@@ -15,6 +15,7 @@ mod detect;
 mod glob;
 
 pub use detect::{detect, Block, Group, Mode, Options, Report, SourceFile, Unanalysed};
+pub use glob::matches as glob_matches;
 
 #[cfg(test)]
 mod tests;

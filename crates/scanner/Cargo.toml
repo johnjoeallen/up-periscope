@@ -9,9 +9,12 @@ repository.workspace = true
 
 [dependencies]
 core-model = { path = "../core-model" }
+periscope-coverage = { path = "../coverage" }
+periscope-duplication = { path = "../duplication" }
 periscope-engines = { path = "../engines" }
 periscope-git = { path = "../git" }
 periscope-sarif = { path = "../sarif" }
+periscope-structure = { path = "../structure" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

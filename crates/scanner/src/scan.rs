@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use core_model::{
     AnalysisKind, AnalysisRecord, AnalysisStatus, CommitSha, Completeness, EngineStatus, Finding,
-    MergeRevisions, RepositoryId, TreeHash,
+    MergeRevisions, MetricSnapshot, RepositoryId, TreeHash, METRIC_DEFINITIONS_VERSION,
 };
 use periscope_engines::{run_all, EngineDef, RunContext};
 use periscope_git::{GitError, MergeOutcome, Repo};
@@ -40,6 +40,12 @@ pub struct ScanOptions {
     pub timeout: Duration,
     pub concurrency: usize,
     pub max_file_bytes: u64,
+    /// Coverage reports to ingest (LCOV, Cobertura, JaCoCo, Go).
+    pub coverage: Vec<PathBuf>,
+    /// Globs of files left out of structural metrics and duplication
+    /// (generated or third-party code). Engines are not affected.
+    pub exclude: Vec<String>,
+    pub duplication: periscope_duplication::Options,
 }
 
 impl ScanOptions {
@@ -54,6 +60,9 @@ impl ScanOptions {
             timeout: Duration::from_secs(300),
             concurrency: 4,
             max_file_bytes: 50 * 1024 * 1024,
+            coverage: Vec::new(),
+            exclude: Vec::new(),
+            duplication: periscope_duplication::Options::default(),
         }
     }
 }
@@ -88,6 +97,10 @@ pub struct ScanReport {
     pub skipped_paths: Vec<(String, String)>,
     pub engines: Vec<EngineSummary>,
     pub findings: Vec<Finding>,
+    /// The authoritative measurements of this analysis (P2§12).
+    pub snapshot: MetricSnapshot,
+    pub duplication: Option<periscope_duplication::Report>,
+    pub coverage: Option<crate::CoverageSection>,
 }
 
 /// Runs a scan.
@@ -119,6 +132,7 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
     let head = repo.resolve(&opts.head)?;
     let tree = repo.tree_of(&head)?;
 
+    let mut changed: Option<periscope_git::ChangedLines> = None;
     let (kind, scope) = match &opts.base {
         None => (AnalysisKind::Commit, None),
         Some(base_rev) => {
@@ -135,6 +149,7 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
                 MergeOutcome::Conflicted => (None, true),
             };
             let changed_files = repo.changed_files(&merge_base, &head)?;
+            changed = Some(repo.changed_lines(&merge_base, &head)?);
             (
                 AnalysisKind::PullRequest(MergeRevisions {
                     target_branch: base_rev.clone(),
@@ -179,8 +194,26 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
     let required_refs: Vec<&str> = required.iter().map(String::as_str).collect();
     let outcome = run_all(&selected, &required_refs, &ctx, opts.concurrency);
 
+    let findings: Vec<Finding> = outcome.findings().cloned().collect();
+    let computed =
+        crate::metrics::compute(&ctx.root, &ctx.files, opts, &findings, changed.as_ref());
+
     record.status = AnalysisStatus::Completed;
-    record.completeness = outcome.completeness.clone();
+    record.completeness = match outcome.completeness.clone() {
+        c if computed.reasons.is_empty() => c,
+        Completeness::Incomplete(mut r) => {
+            r.extend(computed.reasons);
+            Completeness::Incomplete(r)
+        }
+        _ => Completeness::Incomplete(computed.reasons),
+    };
+    let snapshot = MetricSnapshot {
+        analysis_id: record.id,
+        commit: head.clone(),
+        definitions_version: METRIC_DEFINITIONS_VERSION,
+        metrics: computed.metrics,
+        complete: record.completeness.is_complete(),
+    };
 
     let summaries = outcome
         .runs
@@ -195,7 +228,6 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
             required: required.contains(&r.engine),
         })
         .collect();
-    let findings = outcome.runs.into_iter().flat_map(|r| r.findings).collect();
 
     Ok(ScanReport {
         analysis: record,
@@ -208,6 +240,9 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
             .collect(),
         engines: summaries,
         findings,
+        snapshot,
+        duplication: computed.duplication,
+        coverage: computed.coverage,
     })
 }
 

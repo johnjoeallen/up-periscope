@@ -1,6 +1,6 @@
-/// Minimal glob: `*` matches any run of characters (including `/`), `?` one
+/// Minimal glob used for exclusion patterns: `*` matches any run of characters (including `/`), `?` one
 /// character; everything else is literal.
-pub(crate) fn matches(pattern: &str, text: &str) -> bool {
+pub fn matches(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut pi, mut ti) = (0, 0);
     let (mut star, mut mark) = (None, 0);

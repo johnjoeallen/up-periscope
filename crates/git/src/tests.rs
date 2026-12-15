@@ -207,3 +207,40 @@ fn export_skips_oversized_files() {
     assert!(rep.files.is_empty());
     assert_eq!(rep.skipped, [("a.txt".to_owned(), "too large")]);
 }
+
+#[test]
+fn changed_lines_lists_added_and_modified_lines_only() {
+    let (d, r) = init();
+    fs::write(d.path().join("a.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+    git(d.path(), &["add", "a.txt"]);
+    git(d.path(), &["commit", "-q", "-m", "five lines"]);
+    let base = r.resolve("main").unwrap();
+    // Modify line 2, append two lines, add a file, delete another.
+    fs::write(d.path().join("a.txt"), "l1\nCHANGED\nl3\nl4\nl5\nl6\nl7\n").unwrap();
+    fs::write(d.path().join("new.txt"), "x\ny\n").unwrap();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-q", "-m", "edit"]);
+    let head = r.resolve("main").unwrap();
+
+    let c = r.changed_lines(&base, &head).unwrap();
+    assert_eq!(c.lines["a.txt"], [2, 6, 7]);
+    assert_eq!(c.lines["new.txt"], [1, 2]);
+    assert_eq!(c.unparsed_files, 0);
+}
+
+#[test]
+fn changed_lines_ignores_deletions_and_flags_quoted_names() {
+    let (d, r) = init();
+    let base = r.resolve("main").unwrap();
+    git(d.path(), &["rm", "-q", "a.txt"]);
+    fs::write(d.path().join("we\"ird.txt"), "x\n").unwrap();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-q", "-m", "x"]);
+    let head = r.resolve("main").unwrap();
+    let c = r.changed_lines(&base, &head).unwrap();
+    assert!(c.lines.is_empty(), "{:?}", c.lines);
+    assert_eq!(
+        c.unparsed_files, 1,
+        "a file Git quoted is counted, not silently skipped"
+    );
+}

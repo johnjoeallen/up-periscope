@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use core_model::{AnalysisKind, Completeness, EngineStatus, Severity};
+use core_model::{AnalysisKind, Completeness, EngineStatus, Measurement, Severity};
 
 use crate::scan::ScanReport;
 
@@ -78,6 +78,32 @@ pub fn render_terminal(report: &ScanReport) -> String {
         );
         for i in &e.issues {
             let _ = writeln!(o, "    could not import: {i}");
+        }
+    }
+
+    let _ = writeln!(
+        o,
+        "\nmetrics{}",
+        if report.snapshot.complete {
+            ""
+        } else {
+            " (analysis incomplete: values may be missing contributions)"
+        }
+    );
+    for (name, value) in &report.snapshot.metrics {
+        let shown = match value {
+            Measurement::Value(x) if x.fract() == 0.0 => format!("{x:.0}"),
+            Measurement::Value(x) => format!("{x:.1}"),
+            Measurement::Unavailable => "unavailable".to_owned(),
+        };
+        let _ = writeln!(o, "  {name:<30} {shown}");
+    }
+    if let Some(c) = &report.coverage {
+        for (path, why) in &c.unreadable {
+            let _ = writeln!(o, "  coverage report {path} unreadable: {why}");
+        }
+        for issue in &c.issues {
+            let _ = writeln!(o, "  coverage: {issue:?}");
         }
     }
 
