@@ -240,6 +240,12 @@ fn convert(run: &Run, r: &SarifResult, opts: &ImportOptions) -> Result<Finding, 
         .map(|l| to_location(l, opts.root.as_deref()))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let root = opts.root.as_deref();
+    let (title, description) = (scrub(&title, root), description.map(|d| scrub(&d, root)));
+    let remediation = rule
+        .and_then(|x| x.help.as_ref()?.text.clone())
+        .map(|h| scrub(&h, root));
+
     Ok(Finding {
         id: FindingId::new(),
         engine: driver.name.clone(),
@@ -253,7 +259,7 @@ fn convert(run: &Run, r: &SarifResult, opts: &ImportOptions) -> Result<Finding, 
         symbol,
         title,
         description,
-        remediation: rule.and_then(|x| x.help.as_ref()?.text.clone()),
+        remediation,
         related_locations,
         cwe,
         cve: Vec::new(),
@@ -347,6 +353,39 @@ fn cwe_from(tag: &str) -> Option<u32> {
         .next()?
         .parse()
         .ok()
+}
+
+/// Removes the checkout directory from free text. Engines like to quote the
+/// absolute path they were given ("... for file /tmp/x/src/a.txt"); that path
+/// is a throwaway of this machine, not part of the finding.
+fn scrub(text: &str, root: Option<&str>) -> String {
+    let Some(root) = root
+        .map(|r| r.trim_end_matches('/'))
+        .filter(|r| !r.is_empty())
+    else {
+        return text.to_owned();
+    };
+    // `root/` first so "root/a.txt" becomes "a.txt", then a bare "root".
+    // Only whole path components are replaced: "/tmp/x/srcother" is untouched.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(root) {
+        let after = &rest[i + root.len()..];
+        out.push_str(&rest[..i]);
+        match after.chars().next() {
+            Some('/') => rest = &after[1..],
+            Some(c) if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' => {
+                out.push_str(root);
+                rest = after;
+            }
+            _ => {
+                out.push('.');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Makes `uri` repository-relative if it is an absolute path under `root`.
