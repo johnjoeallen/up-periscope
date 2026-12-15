@@ -250,3 +250,31 @@ fn suppressed_findings_stay_in_the_export_with_the_decision() {
     );
     assert!(results[1].get("suppressions").is_none());
 }
+
+#[test]
+fn the_checkout_directory_is_removed_from_message_text() {
+    let doc = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"g","rules":[
+      {"id":"r","fullDescription":{"text":"see /work/src/docs/a.md"},"help":{"text":"fix in /work/src/a.txt"}}]}},
+      "results":[{"ruleId":"r","level":"error",
+        "message":{"text":"secret for file /work/src/a/b.txt. Also /work/srcother/x and /work/src itself"},
+        "locations":[{"physicalLocation":{"artifactLocation":{"uri":"/work/src/a/b.txt"},"region":{"startLine":1}}}]}]}]}"#;
+    let opts = crate::ImportOptions {
+        root: Some("/work/src".into()),
+        ..Default::default()
+    };
+    let rep = crate::import(doc.as_bytes(), opts).unwrap();
+    assert!(rep.issues.is_empty(), "{:?}", rep.issues);
+    let f = &rep.findings[0];
+    assert_eq!(
+        f.title,
+        "secret for file a/b.txt. Also /work/srcother/x and . itself"
+    );
+    assert_eq!(f.description.as_deref(), Some("see docs/a.md"));
+    assert_eq!(f.remediation.as_deref(), Some("fix in a.txt"));
+    assert_eq!(f.location.as_ref().unwrap().path, "a/b.txt");
+
+    // Without a root an absolute location is refused rather than guessed at.
+    let g = crate::import(doc.as_bytes(), crate::ImportOptions::default()).unwrap();
+    assert!(g.findings.is_empty());
+    assert_eq!(g.issues.len(), 1);
+}
