@@ -105,3 +105,43 @@ formatting and comment differences never hide a clone.
   result is incomplete.
 - Detection is purely syntactic: it does not know whether two blocks are
   semantically equivalent.
+
+## Coverage
+
+Coverage is ingested from reports produced by other tools: LCOV, Cobertura,
+JaCoCo (XML) and Go cover profiles. The format is detected from the content.
+XML is parsed without expanding entities or fetching DTDs.
+
+- **Line coverage**: covered executable lines / executable lines. A line is
+  executable if the report lists it; it is covered if its hit count is above
+  zero. **Function coverage**: functions with a hit count above zero / functions
+  the report lists. **Branch coverage**: covered branches / branches.
+- Percentages are always computed from summed totals across all files, never by
+  averaging per-file or per-module percentages.
+- A kind of coverage the report does not carry (for example branches in an LCOV
+  file without `BRDA` records) is **unavailable**, not 0%.
+- **Merging** reports adds line and function hit counts, so combining unit and
+  integration runs of one revision gives their union. Branch identities cannot
+  be compared between tools, so merged branch coverage takes the larger
+  observation per line: a lower bound, never an overstatement.
+- **Go profiles** record statement blocks; every line a block spans takes the
+  block's count, and a line shared by several blocks takes the largest.
+- **New-code coverage** is the coverage of the changed executable lines only;
+  changed lines that are not executable are ignored. It is unavailable when no
+  changed line is executable.
+- A report that cannot be parsed, or is truncated, is an error, never an empty
+  successful result.
+
+### Validation against the analysed revision
+
+Report paths are mapped onto the revision's files (exact match, then the
+longest repository path that is a suffix of an absolute report path, then a
+unique file whose path ends with the report's relative path, as for Java
+packages). A report is **inconsistent** if it names a file that is not in the
+revision, a path that fits several files, or a line number past the end of the
+file (generated from different source). Only matched, in-range files are kept,
+and every problem is listed rather than ignored.
+
+Coverage is measured over the files a report lists. Source files that no report
+mentions are not counted as uncovered; a policy that needs that must supply the
+list of files that should have coverage.
