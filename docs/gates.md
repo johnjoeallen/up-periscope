@@ -110,7 +110,13 @@ merge tree, and presenting one branch's evidence for another's merge yields
 - Missing coverage cannot be treated as passing coverage.
 - A moved target, or a different merge result, invalidates a pull request pass.
 
-Still to come in Phase 5: gates as code (`quality.yaml`) with inheritance and
-mandatory organisation rules, sourcing the policy from the target branch so a
-pull request cannot weaken its own gate, and wiring verdicts into `scan` exit
-codes.
+Gates are normally produced from `quality.yaml` files with inheritance and
+mandatory rules: see `policy.md`. A gate can also list `required_engines`, and
+the evaluator checks them against what the evidence says each engine did
+(performed, cached or skipped count; missing, failed, unavailable or timed
+out make the gate `INCOMPLETE`), independent of which engines the scan chose
+to treat as required.
+
+Still to come in Phase 5: taking the policy from the target branch so a pull
+request cannot weaken its own gate (including its suppressions file), and
+wiring verdicts into `scan` with exit codes 1 and 5.

@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 
 use core_model::{
-    AnalysisKind, AnalysisRecord, AnalysisStatus, CommitSha, Completeness, IncompleteReason,
-    Measurement, MergeRevisions, MetricSnapshot, RepositoryId, TreeHash,
+    AnalysisKind, AnalysisRecord, AnalysisStatus, CommitSha, Completeness, EngineStatus,
+    IncompleteReason, Measurement, MergeRevisions, MetricSnapshot, RepositoryId, TreeHash,
     METRIC_DEFINITIONS_VERSION,
 };
 
 use crate::{
-    evaluate, Action, Condition, Evidence, Expr, Gate, GateError, GateResult, Operator, Outcome,
-    Requirements, Rule, Subject, WhenUnavailable,
+    evaluate, Action, Condition, EngineRun, Evidence, Expr, Gate, GateError, GateResult, Operator,
+    Outcome, Requirements, Rule, Subject, WhenUnavailable,
 };
 
 fn sha(c: char) -> CommitSha {
@@ -29,6 +29,7 @@ impl Fixture {
         Evidence {
             analysis: &self.analysis,
             snapshot: &self.snapshot,
+            engines: &[],
         }
     }
 }
@@ -104,6 +105,7 @@ fn gate(rules: Vec<Rule>) -> Gate {
     Gate {
         name: "test".into(),
         requirements: Requirements::default(),
+        required_engines: vec![],
         rules,
     }
 }
@@ -679,6 +681,7 @@ fn validation_reports_every_problem() {
     let g = Gate {
         name: " ".into(),
         requirements: Requirements::default(),
+        required_engines: vec![],
         rules: vec![
             rule("a", cond("nope", Operator::Equals, 1.0), Action::Fail),
             rule(
@@ -771,4 +774,105 @@ fn reports_serialise_for_the_api_and_audit_log() {
     assert_eq!(j["rules"][0]["explanation"]["type"], "condition");
     assert_eq!(j["rules"][0]["outcome"], "not_met");
     assert_eq!(j["analysed_commit"], "a".repeat(40));
+}
+
+// ---- required analysers ---------------------------------------------------------
+
+fn runs(entries: &[(&str, EngineStatus)]) -> Vec<EngineRun> {
+    entries
+        .iter()
+        .map(|(e, s)| EngineRun {
+            engine: (*e).to_owned(),
+            status: s.clone(),
+        })
+        .collect()
+}
+
+fn with_engines(f: &Fixture, engines: &[EngineRun]) -> GateResult {
+    let mut g = standard();
+    g.required_engines = vec!["gitleaks".into(), "ruff".into()];
+    let ev = Evidence {
+        analysis: &f.analysis,
+        snapshot: &f.snapshot,
+        engines,
+    };
+    evaluate(&g, &subject('a'), ev).result
+}
+
+#[test]
+fn required_engines_must_have_run_regardless_of_what_the_scan_called_complete() {
+    use core_model::EngineStatus as S;
+    let f = analysed('a', GOOD); // the scan itself says Complete
+    assert_eq!(
+        with_engines(
+            &f,
+            &runs(&[("gitleaks", S::Performed), ("ruff", S::Cached)])
+        ),
+        GateResult::Pass
+    );
+    // Not applicable is not a failure.
+    assert_eq!(
+        with_engines(
+            &f,
+            &runs(&[
+                ("gitleaks", S::Performed),
+                ("ruff", S::Skipped("no python".into()))
+            ])
+        ),
+        GateResult::Pass
+    );
+    // Absent: the scan was run without it, and called itself complete.
+    assert_eq!(
+        with_engines(&f, &runs(&[("gitleaks", S::Performed)])),
+        GateResult::Incomplete
+    );
+    assert_eq!(with_engines(&f, &[]), GateResult::Incomplete);
+    // Broken in every way.
+    for bad in [
+        S::Failed("x".into()),
+        S::Unavailable("x".into()),
+        S::TimedOut,
+    ] {
+        assert_eq!(
+            with_engines(
+                &f,
+                &runs(&[("gitleaks", S::Performed), ("ruff", bad.clone())])
+            ),
+            GateResult::Incomplete,
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn engine_strictness_can_be_relaxed_only_through_the_gate() {
+    use core_model::EngineStatus as S;
+    let f = analysed('a', GOOD);
+    let mut g = standard();
+    g.required_engines = vec!["ruff".into()];
+    let ev = |e: &'static [EngineRun]| Evidence {
+        analysis: &f.analysis,
+        snapshot: &f.snapshot,
+        engines: e,
+    };
+    let failed = Box::leak(Box::new(runs(&[("ruff", S::Failed("boom".into()))])));
+    assert_eq!(
+        evaluate(&g, &subject('a'), ev(failed)).result,
+        GateResult::Incomplete
+    );
+    g.requirements.fail_on_engine_error = false;
+    assert_eq!(
+        evaluate(&g, &subject('a'), ev(failed)).result,
+        GateResult::Pass
+    );
+    assert_eq!(
+        evaluate(&g, &subject('a'), ev(&[])).result,
+        GateResult::Incomplete,
+        "still missing"
+    );
+    g.requirements.fail_on_missing_results = false;
+    assert_eq!(
+        evaluate(&g, &subject('a'), ev(&[])).result,
+        GateResult::Pass
+    );
 }

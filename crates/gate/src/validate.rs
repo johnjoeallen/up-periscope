@@ -12,6 +12,8 @@ pub enum GateError {
     NoName,
     #[error("the gate has no rules, so it would pass everything")]
     NoRules,
+    #[error("a required engine name is empty")]
+    EmptyEngineName,
     #[error("a rule has an empty id")]
     EmptyRuleId,
     #[error("rule id {0:?} is used more than once")]
@@ -38,6 +40,9 @@ impl Gate {
         }
         if self.rules.is_empty() {
             errs.push(GateError::NoRules);
+        }
+        if self.required_engines.iter().any(|e| e.trim().is_empty()) {
+            errs.push(GateError::EmptyEngineName);
         }
         let mut seen = HashSet::new();
         for r in &self.rules {
