@@ -15,6 +15,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && rustup component add rustfmt clippy \
  && useradd --create-home ci && chown -R ci /src
+# The pinned tool versions must agree across tools.env, this file and the code.
+COPY scripts/tools.env scripts/tools.env
+COPY Dockerfile Dockerfile
 COPY scripts/ci-check.sh /usr/local/bin/ci-check.sh
 USER ci
 ENV CARGO_HOME=/home/ci/.cargo

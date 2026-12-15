@@ -87,6 +87,9 @@ pub fn render_terminal(report: &ScanReport) -> String {
         for i in &e.issues {
             let _ = writeln!(o, "    could not import: {i}");
         }
+        for w in &e.warnings {
+            let _ = writeln!(o, "    warning: {w}");
+        }
     }
 
     let _ = writeln!(

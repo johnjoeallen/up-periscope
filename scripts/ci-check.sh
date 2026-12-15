@@ -3,7 +3,7 @@
 # Used by the Dockerfile `check` stage; must run as a non-root user.
 set -eu
 
-PGBIN=$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)
+PGBIN=$(find /usr/lib/postgresql -mindepth 2 -maxdepth 2 -name bin | sort | tail -n 1)
 PGDATA=$(mktemp -d)
 "$PGBIN/initdb" -D "$PGDATA" -A trust -U postgres >/dev/null
 "$PGBIN/pg_ctl" -D "$PGDATA" -w -s \

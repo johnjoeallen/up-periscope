@@ -98,6 +98,7 @@ fn skipped(def: &EngineDef, why: &str) -> EngineRun {
         status: EngineStatus::Skipped(why.to_owned()),
         findings: Vec::new(),
         issues: Vec::new(),
+        warnings: Vec::new(),
         duration: std::time::Duration::ZERO,
         exit_code: None,
         stderr_tail: String::new(),

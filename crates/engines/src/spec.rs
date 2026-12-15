@@ -28,6 +28,11 @@ pub struct EngineDef {
     pub program: String,
     pub args: Vec<String>,
     pub version_args: Vec<String>,
+    /// The version this wrapper was verified against. A different version is
+    /// still run, but the run carries a warning: tools change what they
+    /// report between releases, and an unverified version must not look like
+    /// a verified one.
+    pub tested_version: Option<String>,
     pub output: OutputMode,
     pub parser: Parser,
     /// Exit codes that mean "ran successfully" (many linters exit 1 when they
