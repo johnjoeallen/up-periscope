@@ -7,7 +7,7 @@
 > up to date as things change; it is not a log of what was done. For the
 > intended end state see [PROMPT.md](PROMPT.md) and [PLAN.md](PLAN.md).
 
-Last updated: 2026-12-15, against `main` at `889ab39`.
+Last updated: 2026-12-15, against `main` at `150d665`.
 
 ## What it is today
 
@@ -35,7 +35,11 @@ machine and nothing is saved.
   (matched by a fingerprint that survives moved lines, renamed files and
   reformatting), and coverage of the changed lines.
 - **Suppressions** with justification, author, expiry and scope; suppressed
-  findings stay in the report but leave the active counts.
+  findings stay in the report but leave the active counts. Each finding shows its
+  `fp:` fingerprint, and `periscope suppress` appends a validated entry to
+  `.periscope/suppressions.json`. Policy can require an expiry, cap its length,
+  and forbid suppressing some categories or severities; an entry that breaks the
+  limits is refused and the finding keeps counting.
 - **Quality gate** for pull-request scans: rules from `.periscope/repo.yaml`
   **on the target branch** (never the PR's own copy), optionally combined with an
   organisation policy that can mark rules mandatory and grant expiring
@@ -79,8 +83,13 @@ More detail: [what each mode reports](docs/usage.md), [metric definitions](docs/
 - **A gate outside pull requests.** Whole-repository and push scans report but do
   not pass or fail.
 - **Importing results** from tools Periscope does not run itself.
-- **A scanner image.** The deployed Docker image contains only `periscope`. The
-  `engines` build stage has the tools and is used by CI to verify them.
+- **A published scanner image.** `docker build --target scan` produces one with
+  `periscope`, `git` and the pinned tools, and CI builds it, but nothing has been
+  pushed to a registry: the publish workflow has never run, and whether the Forgejo
+  registry is enabled is unconfirmed. The deployed image still holds only `periscope`.
+- **Approval of suppressions.** A Git-file suppression is approved by the review
+  of the pull request that changes `.periscope/`; approval inside Periscope
+  arrives with the server.
 - **AI review, event-driven metrics, trends, dashboards.** Planned, not started.
 - **Approver enforcement.** Periscope refuses to pass a `.periscope/` change on
   its own, but nothing checks who approved it; use required reviewers in the Git
@@ -88,6 +97,11 @@ More detail: [what each mode reports](docs/usage.md), [metric definitions](docs/
 
 ## Known limits
 
+- The Git history contains a fabricated Slack token, a test fixture in
+  `scripts/verify-engines.sh` from the engine-verification commits until the fix
+  after them. It is gone from the current tree, but pushing the full history to
+  GitHub is blocked by its push protection until the secret is allowed there or
+  history is rewritten.
 - Linux only in practice; the install script is x86_64 only.
 - A `--base` scan runs the analysers twice (target and head).
 - Only the committed files at the scanned commit are checked for secrets, not
@@ -103,7 +117,7 @@ More detail: [what each mode reports](docs/usage.md), [metric definitions](docs/
 
 ## What is next
 
-1. A scanner image with the tools, and a way to import results from tools run
+1. Publish the scanner image, and a way to import results from tools run
    elsewhere.
 2. Phase 6 of the plan: stored reports, a server, project tokens, and the server
    re-checking every gate verdict itself.
