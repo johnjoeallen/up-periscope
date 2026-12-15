@@ -267,3 +267,171 @@ fn renamed_files_maps_old_to_new() {
     );
     assert_eq!(m.len(), 1);
 }
+
+// ---- repositories we are not allowed to write to, or do not own --------------------------
+
+/// Every path under `dir` with its size, so any write shows up.
+fn snapshot(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
+    fn walk(d: &Path, out: &mut Vec<(std::path::PathBuf, u64)>) {
+        for e in fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            let m = e.metadata().unwrap();
+            out.push((p.clone(), if m.is_dir() { 0 } else { m.len() }));
+            if m.is_dir() {
+                walk(&p, out);
+            }
+        }
+    }
+    let mut v = Vec::new();
+    walk(dir, &mut v);
+    v.sort();
+    v
+}
+
+fn diverged() -> (TempDir, Repo, CommitSha, CommitSha) {
+    let (d, r) = init();
+    git(d.path(), &["checkout", "-q", "-b", "feature"]);
+    commit_file(d.path(), "f.txt", "feature\n", "feature");
+    git(d.path(), &["checkout", "-q", "main"]);
+    commit_file(d.path(), "m.txt", "main\n", "main");
+    let target = r.resolve("main").unwrap();
+    let source = r.resolve("feature").unwrap();
+    (d, r, target, source)
+}
+
+#[test]
+fn the_prospective_merge_writes_nothing_to_the_repository() {
+    let (d, r, target, source) = diverged();
+    let before = snapshot(&d.path().join(".git"));
+    let MergeOutcome::Clean(tree) = r.prospective_merge(&target, &source).unwrap() else {
+        panic!("expected a clean merge");
+    };
+    assert_eq!(tree.as_str().len(), 40);
+    assert_eq!(
+        snapshot(&d.path().join(".git")),
+        before,
+        "the object store changed"
+    );
+}
+
+#[test]
+fn the_prospective_merge_works_on_a_read_only_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, r, target, source) = diverged();
+    let git_dir = d.path().join(".git");
+    let paths: Vec<_> = snapshot(&git_dir).into_iter().map(|(p, _)| p).collect();
+    let chmod = |mode_dir: u32, mode_file: u32| {
+        for p in paths.iter().chain(std::iter::once(&git_dir)) {
+            let is_dir = fs::metadata(p).unwrap().is_dir();
+            fs::set_permissions(
+                p,
+                fs::Permissions::from_mode(if is_dir { mode_dir } else { mode_file }),
+            )
+            .unwrap();
+        }
+    };
+    chmod(0o555, 0o444);
+    let result = r.prospective_merge(&target, &source);
+    let read = r.read_file(&target, "m.txt");
+    chmod(0o755, 0o644); // so the temp dir can be removed
+    assert!(matches!(result.unwrap(), MergeOutcome::Clean(_)));
+    assert_eq!(read.unwrap(), b"main\n");
+}
+
+#[test]
+fn a_conflicting_merge_is_still_reported_without_touching_the_repository() {
+    let (d, r) = init();
+    git(d.path(), &["checkout", "-q", "-b", "feature"]);
+    commit_file(d.path(), "a.txt", "feature\n", "feature");
+    git(d.path(), &["checkout", "-q", "main"]);
+    commit_file(d.path(), "a.txt", "main\n", "main");
+    let before = snapshot(&d.path().join(".git"));
+    let out = r
+        .prospective_merge(&r.resolve("main").unwrap(), &r.resolve("feature").unwrap())
+        .unwrap();
+    assert_eq!(out, MergeOutcome::Conflicted);
+    assert_eq!(snapshot(&d.path().join(".git")), before);
+}
+
+#[test]
+fn a_repository_owned_by_someone_else_can_still_be_scanned() {
+    // Git's own switch for pretending the repository has a different owner.
+    let (d, _) = init();
+    let refused = Command::new("git")
+        .arg("-C")
+        .arg(d.path())
+        .args(["rev-parse", "HEAD"])
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "precondition: plain git refuses this repository"
+    );
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("dubious ownership"));
+
+    let r = Repo::open(d.path())
+        .unwrap()
+        .with_env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+    let head = r.resolve("HEAD").unwrap();
+    assert_eq!(r.read_file(&head, "a.txt").unwrap(), b"base\n");
+    let dest = TempDir::new().unwrap();
+    assert_eq!(
+        r.export(&head, dest.path(), 1 << 20).unwrap().files.len(),
+        1
+    );
+}
+
+#[test]
+fn trust_is_given_to_the_named_repository_only() {
+    let (_a, _) = init();
+    let (b, _) = init();
+    let refused = Command::new("git")
+        .arg("-C")
+        .arg(b.path())
+        .args(["rev-parse", "HEAD"])
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    // The first repository's trust does not reach the second: each Repo trusts
+    // only the directory it was opened on.
+    let r = Repo::open(b.path())
+        .unwrap()
+        .with_env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+    assert!(r.resolve("HEAD").is_ok());
+    let elsewhere = Command::new("git")
+        .arg("-C")
+        .arg(b.path())
+        .args([
+            "-c",
+            &format!("safe.directory={}", _a.path().display()),
+            "rev-parse",
+            "HEAD",
+        ])
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !elsewhere.status.success(),
+        "trusting another directory must not help"
+    );
+}
+
+#[test]
+fn a_subdirectory_of_the_repository_can_be_named() {
+    let (d, _) = init();
+    fs::create_dir_all(d.path().join("src/deep")).unwrap();
+    commit_file(d.path(), "src/deep/x.txt", "x\n", "deep");
+    let r = Repo::open(d.path().join("src/deep")).unwrap();
+    let head = r.resolve("HEAD").unwrap();
+    assert_eq!(r.read_file(&head, "src/deep/x.txt").unwrap(), b"x\n");
+    let dest = TempDir::new().unwrap();
+    let rep = r.export(&head, dest.path(), 1 << 20).unwrap();
+    assert_eq!(
+        rep.files.len(),
+        2,
+        "the whole commit is exported, not just the subdirectory"
+    );
+    assert!(dest.path().join("a.txt").exists());
+}

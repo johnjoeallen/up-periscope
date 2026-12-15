@@ -63,6 +63,11 @@ pub struct ChangedLines {
 #[derive(Debug, Clone)]
 pub struct Repo {
     dir: PathBuf,
+    /// The directory Git is told to trust (see [`Repo::command`]).
+    trusted: PathBuf,
+    /// Extra environment, only ever set by tests.
+    #[cfg(test)]
+    env: Vec<(String, String)>,
 }
 
 impl Repo {
@@ -71,9 +76,55 @@ impl Repo {
     /// # Errors
     /// Fails if `dir` is not a Git repository.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, GitError> {
-        let repo = Self { dir: dir.into() };
+        let dir = dir.into();
+        let trusted = repository_root(&dir);
+        let repo = Self {
+            dir,
+            trusted,
+            #[cfg(test)]
+            env: Vec::new(),
+        };
         repo.git(&["rev-parse", "--git-dir"])?;
         Ok(repo)
+    }
+
+    #[cfg(test)]
+    fn with_env(mut self, key: &str, value: &str) -> Self {
+        self.env.push((key.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// A `git` command for this repository.
+    ///
+    /// The directory the caller named is trusted for Git's ownership check
+    /// (`safe.directory`), for this command only. Without that, a checkout
+    /// mounted into a container, or owned by another user, is refused with
+    /// "dubious ownership". The caller chose the path, so its own `.git`
+    /// configuration is trusted; the *contents of commits* are not, and nothing
+    /// here runs them (no hooks, no filters, no file monitor).
+    fn command(&self) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&self.dir)
+            .args([
+                "-c",
+                "core.pager=cat",
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "core.fsmonitor=false",
+            ])
+            .arg("-c")
+            .arg(format!("safe.directory={}", self.trusted.display()))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C");
+        #[cfg(test)]
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        cmd
     }
 
     #[must_use]
@@ -82,16 +133,7 @@ impl Repo {
     }
 
     fn run(&self, args: &[&str]) -> Result<Output, GitError> {
-        Ok(Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "core.pager=cat", "-c", "protocol.ext.allow=never"])
-            .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("LC_ALL", "C")
-            .output()?)
+        Ok(self.command().args(args).output()?)
     }
 
     fn git(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
@@ -171,7 +213,24 @@ impl Repo {
             target.as_str(),
             source.as_str(),
         ];
-        let out = self.run(&args)?;
+        // `merge-tree --write-tree` has to write the merged tree objects
+        // somewhere. They go to a scratch directory that reads through to the
+        // repository's own, so the repository is never written to (it may be a
+        // read-only mount) and no stray objects are left in it. The merged
+        // tree's id is returned; its objects are discarded with the scratch.
+        let objects = self.git_text(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ])?;
+        let scratch = tempfile::tempdir()?;
+        let out = self
+            .command()
+            .args(args)
+            .env("GIT_OBJECT_DIRECTORY", scratch.path())
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects)
+            .output()?;
         match out.status.code() {
             Some(0) => {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -241,12 +300,9 @@ impl Repo {
         max_file_bytes: u64,
     ) -> Result<ExportReport, GitError> {
         let listing = self.git(&["ls-tree", "-r", "-z", "--full-tree", "-l", commit.as_str()])?;
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
+        let mut child = self
+            .command()
             .args(["cat-file", "--batch"])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -446,3 +502,12 @@ fn validate_path(path: &str) -> Result<(), GitError> {
 
 #[cfg(test)]
 mod tests;
+
+/// The directory to trust for Git's ownership check: the working tree that
+/// contains `dir`, or `dir` itself for a bare repository.
+fn repository_root(dir: &Path) -> PathBuf {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    dir.ancestors()
+        .find(|d| d.join(".git").exists())
+        .map_or_else(|| dir.clone(), Path::to_path_buf)
+}
