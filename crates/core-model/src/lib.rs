@@ -18,7 +18,9 @@ pub use analysis::{
     AnalysisKind, AnalysisRecord, AnalysisStatus, Completeness, IncompleteReason, MergeRevisions,
 };
 pub use engine::EngineStatus;
-pub use finding::{Category, Finding, FindingId, Location, LocationError, Severity};
+pub use finding::{
+    Category, Finding, FindingId, Fingerprint, FingerprintBasis, Location, LocationError, Severity,
+};
 pub use ids::{AnalysisId, RepositoryId};
 pub use language::Language;
 pub use measurement::Measurement;

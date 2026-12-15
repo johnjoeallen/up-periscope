@@ -181,5 +181,6 @@ fn shellcheck_finding(c: &Value) -> Result<Finding, String> {
         related_locations: Vec::new(),
         cwe: Vec::new(),
         cve: Vec::new(),
+        fingerprint: None,
     })
 }

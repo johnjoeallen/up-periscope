@@ -244,3 +244,26 @@ fn changed_lines_ignores_deletions_and_flags_quoted_names() {
         "a file Git quoted is counted, not silently skipped"
     );
 }
+
+#[test]
+fn renamed_files_maps_old_to_new() {
+    let (d, r) = init();
+    fs::write(
+        d.path().join("big.txt"),
+        "one\ntwo\nthree\nfour\nfive\nsix\n",
+    )
+    .unwrap();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-q", "-m", "big"]);
+    let base = r.resolve("main").unwrap();
+    fs::create_dir_all(d.path().join("sub")).unwrap();
+    git(d.path(), &["mv", "big.txt", "sub/renamed.txt"]);
+    git(d.path(), &["commit", "-q", "-m", "mv"]);
+    let head = r.resolve("main").unwrap();
+    let m = r.renamed_files(&base, &head).unwrap();
+    assert_eq!(
+        m.get("big.txt").map(String::as_str),
+        Some("sub/renamed.txt")
+    );
+    assert_eq!(m.len(), 1);
+}

@@ -95,6 +95,9 @@ fn result(f: &Finding) -> Value {
         }
         r["locations"] = json!([loc]);
     }
+    if let Some(fp) = &f.fingerprint {
+        r["partialFingerprints"] = json!({ format!("periscope/v{}", fp.version): fp.id });
+    }
     if !f.related_locations.is_empty() {
         r["relatedLocations"] = Value::Array(f.related_locations.iter().map(location).collect());
     }

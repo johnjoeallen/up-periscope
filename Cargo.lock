@@ -931,6 +931,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "periscope-fingerprint"
+version = "0.0.0"
+dependencies = [
+ "core-model",
+ "periscope-structure",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "periscope-git"
 version = "0.0.0"
 dependencies = [
@@ -1184,6 +1194,7 @@ dependencies = [
  "periscope-coverage",
  "periscope-duplication",
  "periscope-engines",
+ "periscope-fingerprint",
  "periscope-git",
  "periscope-sarif",
  "periscope-structure",

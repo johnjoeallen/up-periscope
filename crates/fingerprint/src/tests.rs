@@ -1,0 +1,344 @@
+use std::collections::BTreeMap;
+
+use core_model::{Category, Finding, FindingId, FingerprintBasis, Location, Severity};
+
+use crate::{match_findings, Confidence, Fingerprinter, MatchKind, MatchOptions, Uncertainty};
+
+type Files = BTreeMap<&'static str, String>;
+
+fn finding(rule: &str, path: &str, line: u32) -> Finding {
+    Finding {
+        id: FindingId::new(),
+        engine: "eng".into(),
+        rule_id: rule.into(),
+        rule_version: None,
+        category: Category::Bug,
+        severity: Severity::Medium,
+        engine_severity: None,
+        confidence: None,
+        location: Some(Location::new(path, line, line, None, None).unwrap()),
+        symbol: None,
+        title: format!("{rule} problem"),
+        description: None,
+        remediation: None,
+        related_locations: vec![],
+        cwe: vec![],
+        cve: vec![],
+        fingerprint: None,
+    }
+}
+
+fn fp(files: &Files, f: &Finding) -> core_model::Fingerprint {
+    Fingerprinter::new(|p| files.get(p).cloned()).fingerprint(f)
+}
+
+fn prints(files: &Files, mut fs: Vec<Finding>) -> Vec<Finding> {
+    Fingerprinter::new(|p| files.get(p).cloned()).fingerprint_all(&mut fs);
+    fs
+}
+
+fn files(entries: &[(&'static str, &str)]) -> Files {
+    entries.iter().map(|(p, t)| (*p, (*t).to_owned())).collect()
+}
+
+const PY: &str = "\
+class Svc:
+    def run(self, q):
+        data = fetch(q)
+        eval(data)
+        return data
+";
+
+// ---- fingerprints ----------------------------------------------------------
+
+#[test]
+fn survives_shifted_lines_formatting_and_comments() {
+    let a = files(&[("a.py", PY)]);
+    let shifted = files(&[(
+        "a.py",
+        &format!(
+            "# new header\nimport os\n\n{}",
+            PY.replace("eval(data)", "eval( data )  # flagged")
+        ),
+    )]);
+    let before = fp(&a, &finding("S307", "a.py", 4));
+    let after = fp(&shifted, &finding("S307", "a.py", 7));
+    assert_eq!(before.id, after.id);
+    assert_eq!(before.symbol.as_deref(), Some("Svc.run"));
+    assert_eq!(before.basis, FingerprintBasis::Tokens);
+}
+
+#[test]
+fn changes_when_the_flagged_code_changes_or_the_rule_differs() {
+    let a = files(&[("a.py", PY)]);
+    let edited = files(&[("a.py", &PY.replace("eval(data)", "eval(other)"))]);
+    let base = fp(&a, &finding("S307", "a.py", 4));
+    assert_ne!(base.id, fp(&edited, &finding("S307", "a.py", 4)).id);
+    assert_ne!(
+        base.id,
+        fp(&a, &finding("S999", "a.py", 4)).id,
+        "rule is part of identity"
+    );
+    let mut other_engine = finding("S307", "a.py", 4);
+    other_engine.engine = "else".into();
+    assert_ne!(base.id, fp(&a, &other_engine).id);
+}
+
+#[test]
+fn ignores_path_and_enclosing_symbol() {
+    let a = files(&[("a.py", PY)]);
+    let moved = files(&[(
+        "pkg/b.py",
+        &PY.replace("Svc", "Renamed").replace("run", "go"),
+    )]);
+    let before = fp(&a, &finding("S307", "a.py", 4));
+    let after = fp(&moved, &finding("S307", "pkg/b.py", 4));
+    assert_eq!(
+        before.id, after.id,
+        "identity does not depend on where the code lives"
+    );
+    assert_eq!(after.path.as_deref(), Some("pkg/b.py"));
+    assert_eq!(after.symbol.as_deref(), Some("Renamed.go"));
+}
+
+#[test]
+fn unsupported_languages_fall_back_to_normalised_text() {
+    let a = files(&[("x.sh", "echo hi\nrm -rf $1/*\necho done\n")]);
+    let b = files(&[(
+        "x.sh",
+        "#!/bin/sh\n\necho hi\nrm    -rf   $1/*\necho done\n",
+    )]);
+    let before = fp(&a, &finding("SC2115", "x.sh", 2));
+    let after = fp(&b, &finding("SC2115", "x.sh", 4));
+    assert_eq!(before.basis, FingerprintBasis::Text);
+    assert_eq!(before.id, after.id, "whitespace is normalised");
+}
+
+#[test]
+fn findings_without_a_location_or_readable_file_still_get_identity() {
+    let none = Files::new();
+    let mut dep = finding("CVE-1", "unused", 1);
+    dep.location = None;
+    dep.title = "lodash 4.0.0 is vulnerable".into();
+    let a = fp(&none, &dep);
+    assert_eq!(a.basis, FingerprintBasis::NoLocation);
+    assert_eq!(a.id, fp(&none, &dep).id);
+    dep.title = "lodash 4.0.1 is vulnerable".into();
+    assert_ne!(a.id, fp(&none, &dep).id);
+
+    let unreadable = fp(&none, &finding("R", "gone.py", 3));
+    assert_eq!(unreadable.basis, FingerprintBasis::NoLocation);
+}
+
+#[test]
+fn identical_code_in_two_places_shares_an_id_but_not_context() {
+    let src = "def f(a):\n    x = 1\n    eval(a)\n\ndef g(b):\n    y = 2\n    eval(a)\n";
+    let f = files(&[("a.py", src)]);
+    let one = fp(&f, &finding("S", "a.py", 3));
+    let two = fp(&f, &finding("S", "a.py", 7));
+    assert_eq!(one.id, two.id);
+    assert_ne!(one.context, two.context);
+    assert_ne!(one.symbol, two.symbol);
+}
+
+// ---- matching --------------------------------------------------------------
+
+fn run(prev: Vec<Finding>, cur: Vec<Finding>, opts: &MatchOptions) -> crate::MatchResult {
+    match_findings(&prev, &cur, opts).unwrap()
+}
+
+#[test]
+fn unchanged_findings_match_exactly_despite_line_shifts() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("a.py", &format!("import os\n\n\n{PY}"))]);
+    let r = run(
+        prints(&a, vec![finding("S307", "a.py", 4)]),
+        prints(&b, vec![finding("S307", "a.py", 7)]),
+        &MatchOptions::default(),
+    );
+    assert_eq!(r.matched.len(), 1);
+    assert_eq!(
+        r.matched[0].confidence,
+        Confidence::Confirmed(MatchKind::Exact)
+    );
+    assert!(r.new.is_empty() && r.gone.is_empty());
+}
+
+#[test]
+fn new_and_resolved_findings_are_reported() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("a.py", &PY.replace("eval(data)", "run(data)"))]);
+    // Previously flagged line 4 (eval); now line 4 is clean and line 3 is flagged for something else.
+    let r = run(
+        prints(&a, vec![finding("S307", "a.py", 4)]),
+        prints(&b, vec![finding("S999", "a.py", 3)]),
+        &MatchOptions::default(),
+    );
+    assert!(r.matched.is_empty());
+    assert_eq!(r.new, [0]);
+    assert_eq!(r.gone, [0]);
+}
+
+#[test]
+fn moved_file_is_confirmed_without_a_rename_hint() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("moved/a.py", PY)]);
+    let r = run(
+        prints(&a, vec![finding("S307", "a.py", 4)]),
+        prints(&b, vec![finding("S307", "moved/a.py", 4)]),
+        &MatchOptions::default(),
+    );
+    assert_eq!(
+        r.matched[0].confidence,
+        Confidence::Confirmed(MatchKind::Moved)
+    );
+}
+
+#[test]
+fn renamed_file_with_a_hint_is_an_exact_match() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("b.py", PY)]);
+    let mut opts = MatchOptions::default();
+    opts.renames.insert("a.py".into(), "b.py".into());
+    let r = run(
+        prints(&a, vec![finding("S307", "a.py", 4)]),
+        prints(&b, vec![finding("S307", "b.py", 4)]),
+        &opts,
+    );
+    assert_eq!(
+        r.matched[0].confidence,
+        Confidence::Confirmed(MatchKind::Exact)
+    );
+}
+
+#[test]
+fn relocated_method_is_confirmed_moved() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("a.py", &PY.replace("class Svc", "class Other"))]);
+    let r = run(
+        prints(&a, vec![finding("S307", "a.py", 4)]),
+        prints(&b, vec![finding("S307", "a.py", 4)]),
+        &MatchOptions::default(),
+    );
+    assert_eq!(
+        r.matched[0].confidence,
+        Confidence::Confirmed(MatchKind::Moved)
+    );
+}
+
+#[test]
+fn edited_flagged_code_is_only_an_uncertain_match() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("a.py", &PY.replace("eval(data)", "eval(data, {})"))]);
+    let r = run(
+        prints(&a, vec![finding("S307", "a.py", 4)]),
+        prints(&b, vec![finding("S307", "a.py", 4)]),
+        &MatchOptions::default(),
+    );
+    assert_eq!(
+        r.matched[0].confidence,
+        Confidence::Uncertain(Uncertainty::EditedCode)
+    );
+    assert!(r.new.is_empty() && r.gone.is_empty());
+}
+
+const TWICE: &str = "def f(a):\n    x = 1\n    eval(a)\n\ndef g(b):\n    y = 2\n    eval(a)\n";
+
+#[test]
+fn identical_findings_are_told_apart_by_context() {
+    let a = files(&[("a.py", TWICE)]);
+    // Same code, with f and g swapped in position: tier 1 would pair by order and get it wrong,
+    // but both live in the same scopes so exact matching by (path, symbol) is right.
+    let swapped = "def g(b):\n    y = 2\n    eval(a)\n\ndef f(a):\n    x = 1\n    eval(a)\n";
+    let b = files(&[("a.py", swapped)]);
+    let prev = prints(&a, vec![finding("S", "a.py", 3), finding("S", "a.py", 7)]);
+    let cur = prints(&b, vec![finding("S", "a.py", 3), finding("S", "a.py", 7)]);
+    let r = run(prev, cur, &MatchOptions::default());
+    assert_eq!(r.matched.len(), 2);
+    assert!(r
+        .matched
+        .iter()
+        .all(|m| m.confidence == Confidence::Confirmed(MatchKind::Exact)));
+    let pairs: Vec<_> = r.matched.iter().map(|m| (m.previous, m.current)).collect();
+    assert!(
+        pairs.contains(&(0, 1)) && pairs.contains(&(1, 0)),
+        "{pairs:?}"
+    );
+}
+
+#[test]
+fn context_disambiguates_identical_findings_that_moved() {
+    let a = files(&[("a.py", TWICE)]);
+    let b = files(&[("z/a.py", TWICE)]);
+    let prev = prints(&a, vec![finding("S", "a.py", 3), finding("S", "a.py", 7)]);
+    let cur = prints(
+        &b,
+        vec![finding("S", "z/a.py", 7), finding("S", "z/a.py", 3)],
+    );
+    let r = run(prev, cur, &MatchOptions::default());
+    assert_eq!(r.matched.len(), 2);
+    assert!(
+        r.matched
+            .iter()
+            .all(|m| m.confidence == Confidence::Confirmed(MatchKind::ByContext)),
+        "{:?}",
+        r.matched
+    );
+    // prev 0 (line 3) pairs with cur 1 (line 3), prev 1 with cur 0.
+    let pairs: Vec<_> = r.matched.iter().map(|m| (m.previous, m.current)).collect();
+    assert!(
+        pairs.contains(&(0, 1)) && pairs.contains(&(1, 0)),
+        "{pairs:?}"
+    );
+}
+
+#[test]
+fn indistinguishable_candidates_are_paired_but_flagged_ambiguous() {
+    let one = "def f(a):\n    eval(a)\n";
+    let a = files(&[("a.py", one), ("b.py", one), ("c.py", one)]);
+    let b = files(&[("x.py", one), ("y.py", one)]);
+    let prev = prints(
+        &a,
+        vec![
+            finding("S", "a.py", 2),
+            finding("S", "b.py", 2),
+            finding("S", "c.py", 2),
+        ],
+    );
+    let cur = prints(&b, vec![finding("S", "x.py", 2), finding("S", "y.py", 2)]);
+    let r = run(prev, cur, &MatchOptions::default());
+    assert_eq!(r.matched.len(), 2);
+    assert!(r.matched.iter().all(|m| matches!(
+        m.confidence,
+        Confidence::Uncertain(Uncertainty::Ambiguous) | Confidence::Confirmed(MatchKind::ByContext)
+    )));
+    assert_eq!(r.gone.len(), 1, "one of the three is gone");
+    assert!(r.new.is_empty());
+}
+
+#[test]
+fn one_of_two_identical_findings_fixed_leaves_one_matched() {
+    let a = files(&[("a.py", TWICE)]);
+    let b = files(&[(
+        "a.py",
+        &TWICE.replace("    y = 2\n    eval(a)\n", "    y = 2\n"),
+    )]);
+    let prev = prints(&a, vec![finding("S", "a.py", 3), finding("S", "a.py", 7)]);
+    let cur = prints(&b, vec![finding("S", "a.py", 3)]);
+    let r = run(prev, cur, &MatchOptions::default());
+    assert_eq!(r.matched.len(), 1);
+    assert_eq!(r.gone.len(), 1);
+    assert_eq!(r.matched[0].previous, 0, "the one in f, which still exists");
+}
+
+#[test]
+fn findings_without_fingerprints_are_rejected() {
+    let f = vec![finding("S", "a.py", 1)];
+    assert!(match_findings(&f, &f, &MatchOptions::default()).is_err());
+}
+
+#[test]
+fn empty_inputs() {
+    let r = run(vec![], vec![], &MatchOptions::default());
+    assert!(r.matched.is_empty() && r.new.is_empty() && r.gone.is_empty());
+}

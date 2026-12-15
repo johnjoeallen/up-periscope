@@ -194,7 +194,10 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
     let required_refs: Vec<&str> = required.iter().map(String::as_str).collect();
     let outcome = run_all(&selected, &required_refs, &ctx, opts.concurrency);
 
-    let findings: Vec<Finding> = outcome.findings().cloned().collect();
+    let mut findings: Vec<Finding> = outcome.findings().cloned().collect();
+    let root = ctx.root.clone();
+    periscope_fingerprint::Fingerprinter::new(|p| std::fs::read_to_string(root.join(p)).ok())
+        .fingerprint_all(&mut findings);
     let computed =
         crate::metrics::compute(&ctx.root, &ctx.files, opts, &findings, changed.as_ref());
 
