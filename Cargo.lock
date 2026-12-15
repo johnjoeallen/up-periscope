@@ -942,6 +942,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "periscope-gate"
+version = "0.0.0"
+dependencies = [
+ "core-model",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "periscope-git"
 version = "0.0.0"
 dependencies = [
