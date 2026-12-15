@@ -4,16 +4,21 @@ use serde_json::Value;
 
 use crate::SarifError;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ImportOptions {
     /// Category used when the rule's tags don't indicate one.
     pub default_category: Category,
+    /// Checkout directory. Some engines (ruff, for one) report absolute
+    /// `file://` URIs; those under this directory are made repository-relative.
+    /// Absolute paths anywhere else are still rejected.
+    pub root: Option<String>,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
         Self {
             default_category: Category::CodingStandard,
+            root: None,
         }
     }
 }
@@ -156,7 +161,7 @@ pub fn import(json: &[u8], opts: ImportOptions) -> Result<ImportReport, SarifErr
     for run in &log.runs {
         let engine = &run.tool.driver.name;
         for (i, result) in run.results.iter().enumerate() {
-            match convert(run, result, opts) {
+            match convert(run, result, &opts) {
                 Ok(f) => report.findings.push(f),
                 Err(reason) => {
                     report.issues.push(ImportIssue {
@@ -171,7 +176,7 @@ pub fn import(json: &[u8], opts: ImportOptions) -> Result<ImportReport, SarifErr
     Ok(report)
 }
 
-fn convert(run: &Run, r: &SarifResult, opts: ImportOptions) -> Result<Finding, String> {
+fn convert(run: &Run, r: &SarifResult, opts: &ImportOptions) -> Result<Finding, String> {
     let driver = &run.tool.driver;
     let rule = r.rule_index.and_then(|i| driver.rules.get(i)).or_else(|| {
         r.rule_id
@@ -202,14 +207,26 @@ fn convert(run: &Run, r: &SarifResult, opts: ImportOptions) -> Result<Finding, S
     let category = category_from(&tags).unwrap_or(opts.default_category);
     let cwe = tags.iter().filter_map(|t| cwe_from(t)).collect::<Vec<_>>();
 
+    // The result's message is the instance-specific text; rule short
+    // descriptions are often templates (ruff's contain "{name}").
     let message = r.message.as_ref().and_then(|m| m.text.clone());
-    let title = rule
-        .and_then(|x| x.short_description.as_ref()?.text.clone())
-        .or_else(|| message.clone())
+    let title = message
+        .as_deref()
+        .and_then(|m| m.lines().next())
+        .map(str::to_owned)
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| rule.and_then(|x| x.short_description.as_ref()?.text.clone()))
         .unwrap_or_else(|| rule_id.clone());
+    let multiline = message
+        .as_deref()
+        .filter(|m| m.trim().lines().count() > 1)
+        .map(str::to_owned);
+    let description = rule
+        .and_then(|x| x.full_description.as_ref()?.text.clone())
+        .or(multiline);
 
     let location = match r.locations.first() {
-        Some(l) => Some(to_location(l)?),
+        Some(l) => Some(to_location(l, opts.root.as_deref())?),
         None => None,
     };
     let symbol = r.locations.first().and_then(|l| {
@@ -220,7 +237,7 @@ fn convert(run: &Run, r: &SarifResult, opts: ImportOptions) -> Result<Finding, S
     let related_locations = r
         .related_locations
         .iter()
-        .map(to_location)
+        .map(|l| to_location(l, opts.root.as_deref()))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Finding {
@@ -235,8 +252,7 @@ fn convert(run: &Run, r: &SarifResult, opts: ImportOptions) -> Result<Finding, S
         location,
         symbol,
         title,
-        description: message
-            .or_else(|| rule.and_then(|x| x.full_description.as_ref()?.text.clone())),
+        description,
         remediation: rule.and_then(|x| x.help.as_ref()?.text.clone()),
         related_locations,
         cwe,
@@ -244,7 +260,7 @@ fn convert(run: &Run, r: &SarifResult, opts: ImportOptions) -> Result<Finding, S
     })
 }
 
-fn to_location(l: &SarifLocation) -> Result<Location, String> {
+fn to_location(l: &SarifLocation, root: Option<&str>) -> Result<Location, String> {
     let phys = l
         .physical
         .as_ref()
@@ -258,7 +274,8 @@ fn to_location(l: &SarifLocation) -> Result<Location, String> {
         let sl = g.start_line.unwrap_or(1);
         (sl, g.end_line.unwrap_or(sl), g.start_column, g.end_column)
     });
-    Location::new(uri, sl, el, sc, ec).map_err(|e| format!("{uri}: {e}"))
+    let path = relative_to(uri, root);
+    Location::new(path, sl, el, sc, ec).map_err(|e| format!("{uri}: {e}"))
 }
 
 fn security_severity(props: Option<&Value>) -> Option<f64> {
@@ -329,4 +346,14 @@ fn cwe_from(tag: &str) -> Option<u32> {
         .next()?
         .parse()
         .ok()
+}
+
+/// Makes `uri` repository-relative if it is an absolute path under `root`.
+fn relative_to<'a>(uri: &'a str, root: Option<&str>) -> &'a str {
+    let path = uri.strip_prefix("file://").unwrap_or(uri);
+    root.and_then(|r| {
+        path.strip_prefix(r.trim_end_matches('/'))?
+            .strip_prefix('/')
+    })
+    .unwrap_or(uri)
 }

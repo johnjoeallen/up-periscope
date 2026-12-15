@@ -32,6 +32,7 @@ pub fn export(findings: &[Finding]) -> Value {
                     json!({
                         "id": id,
                         "shortDescription": { "text": f.title },
+                        "fullDescription": { "text": f.description.as_deref().unwrap_or(&f.title) },
                         "properties": { "tags": tags },
                     })
                 })
@@ -84,7 +85,7 @@ fn result(f: &Finding) -> Value {
     let mut r = json!({
         "ruleId": f.rule_id,
         "level": level(f.severity),
-        "message": { "text": f.description.as_deref().unwrap_or(&f.title) },
+        "message": { "text": f.title },
         "properties": { "periscope/severity": f.severity },
     });
     if let Some(l) = &f.location {
