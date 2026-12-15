@@ -963,3 +963,37 @@ fn suppressed_new_findings_are_not_counted_as_new() {
     let c = r.lifecycle.unwrap().classification.unwrap();
     assert_eq!(c.counts.introduced, 2, "classification still sees both");
 }
+
+// ---- the gate's view of the snapshot -----------------------------------------
+
+#[test]
+fn every_metric_a_scan_produces_is_known_to_the_gate_and_vice_versa() {
+    // A scan that exercises everything: structure, duplication, coverage,
+    // a baseline and suppressions.
+    let d = repo();
+    commit(d.path(), "a.py", TWO_EVALS);
+    feature(&d);
+    commit(d.path(), "b.py", "def h(c):\n    return eval(c)\n");
+    let s = TempDir::new().unwrap();
+    let lcov = s.path().join("c.info");
+    fs::write(&lcov, "SF:a.py\nDA:1,1\nend_of_record\n").unwrap();
+    let mut o = pr(&d);
+    o.coverage = vec![lcov];
+    o.suppressions = Some(suppression_file(&s, &[]));
+    let r = scan(&o, vec![grepper()]).unwrap();
+
+    let produced: std::collections::BTreeSet<&str> =
+        r.snapshot.metrics.keys().map(String::as_str).collect();
+    let known: std::collections::BTreeSet<&str> =
+        core_model::SNAPSHOT_METRICS.iter().copied().collect();
+    assert_eq!(
+        known.difference(&produced).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "listed for gates but never produced"
+    );
+    assert_eq!(
+        produced.difference(&known).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "produced but not usable in a gate: add it to SNAPSHOT_METRICS"
+    );
+}
