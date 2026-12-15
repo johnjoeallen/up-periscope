@@ -7,7 +7,7 @@
 > up to date as things change; it is not a log of what was done. For the
 > intended end state see [PROMPT.md](PROMPT.md) and [PLAN.md](PLAN.md).
 
-Last updated: 2026-12-15, against `main` at `199abc2`.
+Last updated: 2026-12-15, against `main` at `889ab39`.
 
 ## What it is today
 
@@ -89,9 +89,6 @@ More detail: [what each mode reports](docs/usage.md), [metric definitions](docs/
 ## Known limits
 
 - Linux only in practice; the install script is x86_64 only.
-- Pull-request scans write to the repository's object store, and Git refuses
-  repositories owned by another user. So a read-only or bind-mounted checkout
-  does not work yet (a fix is in review).
 - A `--base` scan runs the analysers twice (target and head).
 - Only the committed files at the scanned commit are checked for secrets, not
   Git history.
@@ -106,10 +103,9 @@ More detail: [what each mode reports](docs/usage.md), [metric definitions](docs/
 
 ## What is next
 
-1. Make mounted and read-only repositories work (in review).
-2. A scanner image with the tools, and a way to import results from tools run
+1. A scanner image with the tools, and a way to import results from tools run
    elsewhere.
-3. Phase 6 of the plan: stored reports, a server, project tokens, and the server
+2. Phase 6 of the plan: stored reports, a server, project tokens, and the server
    re-checking every gate verdict itself.
 
 ## Where things live
