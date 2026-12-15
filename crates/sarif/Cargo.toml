@@ -1,0 +1,17 @@
+[package]
+name = "periscope-sarif"
+description = "SARIF 2.1.0 import and export for the periscope findings model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+core-model = { path = "../core-model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[lints]
+workspace = true

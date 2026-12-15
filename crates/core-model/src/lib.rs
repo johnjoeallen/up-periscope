@@ -6,6 +6,7 @@
 //! from zero.
 
 mod analysis;
+mod finding;
 mod ids;
 mod measurement;
 mod revision;
@@ -13,6 +14,7 @@ mod revision;
 pub use analysis::{
     AnalysisKind, AnalysisRecord, AnalysisStatus, Completeness, IncompleteReason, MergeRevisions,
 };
+pub use finding::{Category, Finding, FindingId, Location, LocationError, Severity};
 pub use ids::{AnalysisId, RepositoryId};
 pub use measurement::Measurement;
 pub use revision::{CommitSha, ObjectIdError, TreeHash};

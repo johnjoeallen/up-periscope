@@ -765,6 +765,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "periscope-sarif"
+version = "0.0.0"
+dependencies = [
+ "core-model",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
