@@ -1,6 +1,6 @@
 use core_model::{
-    AnalysisKind, AnalysisRecord, AnalysisStatus, CommitSha, Completeness, Measurement,
-    MetricSnapshot, TreeHash, METRIC_DEFINITIONS_VERSION,
+    AnalysisKind, AnalysisRecord, AnalysisStatus, CommitSha, Completeness, EngineStatus,
+    Measurement, MetricSnapshot, TreeHash, METRIC_DEFINITIONS_VERSION,
 };
 use serde::Serialize;
 
@@ -22,11 +22,20 @@ pub struct Subject {
     pub prospective_merge_tree: Option<TreeHash>,
 }
 
-/// The immutable evidence: one analysis and its metric snapshot.
+/// What happened to one engine in the analysis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EngineRun {
+    pub engine: String,
+    pub status: EngineStatus,
+}
+
+/// The immutable evidence: one analysis, its metric snapshot and what each
+/// engine did.
 #[derive(Debug, Clone, Copy)]
 pub struct Evidence<'a> {
     pub analysis: &'a AnalysisRecord,
     pub snapshot: &'a MetricSnapshot,
+    pub engines: &'a [EngineRun],
 }
 
 /// Evaluates `gate` for `subject` using `evidence`. Pure and deterministic.
@@ -124,6 +133,9 @@ pub fn evaluate(gate: &Gate, subject: &Subject, evidence: Evidence<'_>) -> GateR
     }
     check_target(&mut push, req.require_current_target_commit, subject, a);
 
+    // The engines the policy requires actually ran.
+    check_engines(&mut push, gate, evidence.engines);
+
     // The analysis is complete.
     match (&a.completeness, req.require_complete_analysis) {
         (Completeness::Complete, _) => {
@@ -197,6 +209,57 @@ pub fn evaluate(gate: &Gate, subject: &Subject, evidence: Evidence<'_>) -> GateR
         analysed_commit: a.source_commit.clone(),
         checks,
         rules,
+    }
+}
+
+fn check_engines(
+    push: &mut impl FnMut(&'static str, CheckOutcome, String),
+    gate: &Gate,
+    runs: &[EngineRun],
+) {
+    if gate.required_engines.is_empty() {
+        push(
+            "required analysers",
+            CheckOutcome::Ok,
+            "none required".into(),
+        );
+        return;
+    }
+    let req = gate.requirements;
+    let mut missing = Vec::new();
+    let mut broken = Vec::new();
+    for name in &gate.required_engines {
+        match runs.iter().find(|r| &r.engine == name) {
+            None => missing.push(name.as_str()),
+            Some(r) => {
+                if let Some(why) = r.status.incomplete_reason(name) {
+                    broken.push(format!("{why:?}"));
+                }
+            }
+        }
+    }
+    let mut problems = Vec::new();
+    if req.fail_on_missing_results && !missing.is_empty() {
+        problems.push(format!(
+            "no result from required engine(s): {}",
+            missing.join(", ")
+        ));
+    }
+    if req.fail_on_engine_error && !broken.is_empty() {
+        problems.push(broken.join("; "));
+    }
+    if problems.is_empty() {
+        push(
+            "required analysers",
+            CheckOutcome::Ok,
+            gate.required_engines.join(", "),
+        );
+    } else {
+        push(
+            "required analysers",
+            CheckOutcome::Raises(GateResult::Incomplete),
+            problems.join("; "),
+        );
     }
 }
 

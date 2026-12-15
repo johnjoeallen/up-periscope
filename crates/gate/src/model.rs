@@ -134,6 +134,12 @@ pub struct Requirements {
     pub require_current_target_commit: bool,
     pub require_complete_analysis: bool,
     pub fail_on_analysis_error: bool,
+    /// A required engine that failed, was unavailable or timed out makes the
+    /// gate `Incomplete`.
+    pub fail_on_engine_error: bool,
+    /// A required engine with no result in the evidence at all makes the
+    /// gate `Incomplete`.
+    pub fail_on_missing_results: bool,
 }
 
 impl Default for Requirements {
@@ -143,6 +149,8 @@ impl Default for Requirements {
             require_current_target_commit: true,
             require_complete_analysis: true,
             fail_on_analysis_error: true,
+            fail_on_engine_error: true,
+            fail_on_missing_results: true,
         }
     }
 }
@@ -153,6 +161,11 @@ pub struct Gate {
     pub name: String,
     #[serde(default)]
     pub requirements: Requirements,
+    /// Engines that must have produced results (or been skipped as not
+    /// applicable). This is checked against what the evidence says ran, not
+    /// against what the scan chose to treat as required.
+    #[serde(default)]
+    pub required_engines: Vec<String>,
     pub rules: Vec<Rule>,
 }
 
