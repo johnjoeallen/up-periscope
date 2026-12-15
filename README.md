@@ -38,3 +38,26 @@ up-periscope exists to establish **trustworthy evidence of code quality**: to fi
 No successful analysis of unrelated code can ever authorise a merge.
 
 The full product specification lives in [PROMPT.md](PROMPT.md).
+
+## Using it
+
+`periscope scan` analyses committed code in a Git repository: an exact commit,
+never your uncommitted edits.
+
+```
+periscope scan --head main                      # the whole code base at a commit
+periscope scan --head my-branch                 # one branch (same thing, other commit)
+periscope scan --head my-branch --base main     # a pull request, with a quality gate
+```
+
+The first two report the findings, metrics and each analyser's status. The pull
+request form also classifies findings as introduced, existing or resolved,
+measures coverage of the changed lines, and returns a quality-gate verdict with
+the reason for every rule, judged by the policy on the **target** branch
+(`.periscope/repo.yaml`). Exit codes: `0` passed, `1` gate failed, `2` bad
+options, `3` incomplete or stale, `4` error, `5` review required. A missing or
+failed analyser is never reported as zero findings.
+
+See [what each mode reports](docs/usage.md), [policy files](docs/policy.md), and a
+[CI example](docs/ci-example.md).
+
