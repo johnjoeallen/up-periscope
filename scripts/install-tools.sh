@@ -14,8 +14,10 @@
 set -eu
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-# shellcheck source=tools.env
-# shellcheck source-path=SCRIPTDIR
+# tools.env is plain KEY=value lines (a test checks them against the Dockerfile and
+# the wrappers). Periscope's own shellcheck run does not follow sourced files, on
+# purpose, so it is not followed here either.
+# shellcheck disable=SC1091
 . "$here/tools.env"
 
 bin_dir=${PERISCOPE_BIN_DIR:-$HOME/.local/bin}

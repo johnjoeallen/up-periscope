@@ -33,7 +33,9 @@ scripts/uninstall-tools.sh
 - If `~/.local/bin` is not on your `PATH`, or another copy comes earlier, the
   script says so.
 
-The Docker `engines` stage installs the same pinned versions for CI.
+The Docker `engines` stage installs the same pinned versions for CI, and the
+`scan` stage is the image to run scans in: `docker build --target scan -t periscope-scan .`
+(see [the CI example](ci-example.md)).
 
 ## Versions
 

@@ -1,6 +1,7 @@
 # Multi-stage build of the single `periscope` binary.
 #   docker build --target check .   # fmt + clippy + tests (used by CI)
 #   docker build .                  # runtime image (what Ignition deploys)
+#   docker build --target scan .    # scanner image (periscope + git + analysers)
 # Every app is deployed listening on 8080 (also handed over as $PORT).
 FROM rust:1.93-slim AS builder
 WORKDIR /src
@@ -43,6 +44,24 @@ RUN apt-get update \
 COPY --from=build /src/target/release/periscope /usr/local/bin/periscope
 COPY scripts/verify-engines.sh /usr/local/bin/verify-engines.sh
 RUN verify-engines.sh
+
+# The scanner image: periscope with git and the pinned analysers, for running
+# `periscope scan` in CI or locally without installing anything.
+#   docker build --target scan -t periscope-scan .
+#   docker run --rm -v "$PWD:/repo:ro" periscope-scan scan --head HEAD --base origin/main
+# Built on the engines stage, so the tools in it have already been verified
+# against the wrappers. It runs as root by default, because CI job containers
+# usually need to write to a root-owned workspace; use --user to change that.
+FROM engines AS scan
+ARG VERSION=dev
+ARG GIT_SHA=unknown
+LABEL org.opencontainers.image.title="periscope-scan" \
+      org.opencontainers.image.description="Periscope scanner with git, gitleaks, ruff and shellcheck" \
+      org.opencontainers.image.version=$VERSION \
+      org.opencontainers.image.revision=$GIT_SHA
+WORKDIR /repo
+ENTRYPOINT ["periscope"]
+CMD ["--help"]
 
 FROM debian:trixie-slim
 # Ignition's build passes these in; the binary shows them on its status page.

@@ -34,3 +34,20 @@ jobs:
 
       - name: verify engine wrappers
         run: docker build --target engines .
+
+  scan-image:
+    # The scanner image (periscope + git + analysers) builds and starts.
+    runs-on: docker-cli
+    steps:
+      - name: Prepare job tools
+        run: apk add --no-cache nodejs
+
+      - uses: actions/checkout@v4
+
+      - name: build the scanner image
+        run: docker build --target scan -t periscope-scan:ci .
+
+      - name: it starts, and its tools are the pinned ones
+        run: |
+          docker run --rm periscope-scan:ci --version
+          docker run --rm --entrypoint sh periscope-scan:ci -c 'gitleaks version && ruff --version && shellcheck --version | sed -n 2p && git --version'

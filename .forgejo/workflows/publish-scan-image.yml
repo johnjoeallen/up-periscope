@@ -1,0 +1,66 @@
+# Publishes the scanner image (periscope + git + the pinned analysers) to the
+# Forgejo container registry, so CI jobs can use it instead of building from
+# source on every run.
+#
+# Runs when a version tag is pushed, or by hand. It needs two repository
+# secrets, REGISTRY_USER and REGISTRY_TOKEN (a token allowed to write packages),
+# and FAILS if they are missing: a release that did not publish must not look
+# like one that did.
+#
+# NOT YET RUN: it has not been exercised on a runner, and the registry has not
+# been confirmed to be enabled on this instance.
+name: publish-scan-image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: git.triplej.ignition.classesarecode.net
+  IMAGE: triplej/periscope-scan
+
+jobs:
+  publish:
+    runs-on: docker-cli
+    steps:
+      - name: Prepare job tools
+        run: apk add --no-cache nodejs
+
+      - uses: actions/checkout@v4
+
+      - name: Require registry credentials
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$REGISTRY_USER" ] || [ -z "$REGISTRY_TOKEN" ]; then
+            echo "REGISTRY_USER and REGISTRY_TOKEN must be set as repository secrets; nothing was published" >&2
+            exit 1
+          fi
+
+      - name: Build
+        run: |
+          short=$(git rev-parse --short HEAD)
+          version=${GITHUB_REF_NAME:-manual-$short}
+          docker build --target scan \
+            --build-arg VERSION="$version" --build-arg GIT_SHA="$short" \
+            -t "$REGISTRY/$IMAGE:$version" -t "$REGISTRY/$IMAGE:sha-$short" .
+          echo "version=$version" >> "$GITHUB_ENV"
+          echo "short=$short" >> "$GITHUB_ENV"
+
+      - name: Smoke test before publishing
+        run: docker run --rm "$REGISTRY/$IMAGE:$version" --version
+
+      - name: Push
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
+          docker push "$REGISTRY/$IMAGE:$version"
+          docker push "$REGISTRY/$IMAGE:sha-$short"
