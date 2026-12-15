@@ -10,6 +10,7 @@
 mod compute;
 pub mod lifecycle;
 pub mod matcher;
+pub mod suppress;
 
 pub use compute::Fingerprinter;
 pub use lifecycle::{

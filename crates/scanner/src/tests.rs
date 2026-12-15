@@ -731,3 +731,235 @@ fn an_unusable_baseline_report_is_an_error_not_an_empty_baseline() {
         Err(ScanError::Git(_))
     ));
 }
+
+// ---- suppressions ----------------------------------------------------------
+
+fn suppression_file(dir: &TempDir, entries: &[serde_json::Value]) -> std::path::PathBuf {
+    let p = dir.path().join("suppressions.json");
+    fs::write(
+        &p,
+        serde_json::json!({ "suppressions": entries }).to_string(),
+    )
+    .unwrap();
+    p
+}
+
+fn entry(fp: &str, status: &str, expires: Option<&str>) -> serde_json::Value {
+    let mut e = serde_json::json!({
+        "fingerprint": fp,
+        "status": status,
+        "justification": "legacy code, risk accepted in review",
+        "author": "ann",
+        "created": "2026-01-01",
+    });
+    if let Some(x) = expires {
+        e["expires"] = x.into();
+    }
+    e
+}
+
+fn fp_of(r: &crate::ScanReport, path: &str) -> String {
+    r.findings
+        .iter()
+        .find(|f| f.location.as_ref().unwrap().path == path)
+        .unwrap()
+        .fingerprint
+        .as_ref()
+        .unwrap()
+        .id
+        .clone()
+}
+
+fn two_files() -> TempDir {
+    let d = repo();
+    commit(d.path(), "a.py", "def f(a):\n    return eval(a)\n");
+    commit(
+        d.path(),
+        "b.py",
+        "def g(b):\n    return exec(b) or eval(b)\n",
+    );
+    d
+}
+
+#[test]
+fn suppressed_findings_leave_the_active_counts_but_stay_in_the_report() {
+    let d = two_files();
+    let first = scan(&opts(&d), vec![grepper()]).unwrap();
+    assert_eq!(count(&first, "findings.total"), Measurement::Value(2.0));
+
+    let s = TempDir::new().unwrap();
+    let mut o = opts(&d);
+    o.today = "2026-06-01".parse().unwrap();
+    o.suppressions = Some(suppression_file(
+        &s,
+        &[entry(
+            &fp_of(&first, "a.py"),
+            "false_positive",
+            Some("2026-12-31"),
+        )],
+    ));
+    let r = scan(&o, vec![grepper()]).unwrap();
+
+    assert_eq!(r.findings.len(), 2, "nothing is deleted");
+    assert_eq!(count(&r, "findings.total"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "findings.high"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "findings.suppressed"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "suppressions.expired"), Measurement::Value(0.0));
+    assert_eq!(count(&r, "suppressions.unused"), Measurement::Value(0.0));
+    assert!(r.snapshot.complete);
+
+    let sp = r.suppressions.as_ref().unwrap();
+    assert_eq!(sp.file_sha256.len(), 64);
+    let t = render_terminal(&r);
+    assert!(t.contains("findings: 1"), "{t}");
+    assert!(t.contains("suppressed(falsepositive)"), "{t}");
+    assert!(t.contains("1 suppressed"), "{t}");
+
+    // SARIF keeps the finding and records the decision.
+    let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&r).unwrap()).unwrap();
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let marked: Vec<_> = results
+        .iter()
+        .filter(|x| x.get("suppressions").is_some())
+        .collect();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0]["suppressions"][0]["status"], "accepted");
+    assert!(marked[0]["suppressions"][0]["justification"]
+        .as_str()
+        .unwrap()
+        .contains("ann"));
+}
+
+#[test]
+fn expired_suppressions_make_the_finding_count_again() {
+    let d = two_files();
+    let first = scan(&opts(&d), vec![grepper()]).unwrap();
+    let s = TempDir::new().unwrap();
+    let mut o = opts(&d);
+    o.suppressions = Some(suppression_file(
+        &s,
+        &[entry(
+            &fp_of(&first, "a.py"),
+            "accepted",
+            Some("2026-05-31"),
+        )],
+    ));
+    o.today = "2026-06-01".parse().unwrap();
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(count(&r, "findings.total"), Measurement::Value(2.0));
+    assert_eq!(count(&r, "findings.suppressed"), Measurement::Value(0.0));
+    assert_eq!(count(&r, "suppressions.expired"), Measurement::Value(1.0));
+    assert!(render_terminal(&r).contains("EXPIRED"));
+
+    // The last day still counts as valid.
+    o.today = "2026-05-31".parse().unwrap();
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(count(&r, "findings.total"), Measurement::Value(1.0));
+}
+
+#[test]
+fn stale_suppressions_are_reported_as_unused() {
+    let d = two_files();
+    let s = TempDir::new().unwrap();
+    let mut o = opts(&d);
+    o.suppressions = Some(suppression_file(
+        &s,
+        &[entry(&"0".repeat(32), "accepted", None)],
+    ));
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(count(&r, "suppressions.unused"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "findings.total"), Measurement::Value(2.0));
+    let t = render_terminal(&r);
+    assert!(t.contains("unused") && t.contains("remove it"), "{t}");
+}
+
+#[test]
+fn under_review_is_shown_but_still_counts() {
+    let d = two_files();
+    let first = scan(&opts(&d), vec![grepper()]).unwrap();
+    let s = TempDir::new().unwrap();
+    let mut o = opts(&d);
+    o.suppressions = Some(suppression_file(
+        &s,
+        &[entry(&fp_of(&first, "a.py"), "under_review", None)],
+    ));
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(count(&r, "findings.total"), Measurement::Value(2.0));
+    assert_eq!(count(&r, "findings.suppressed"), Measurement::Value(0.0));
+    let t = render_terminal(&r);
+    assert!(t.contains("underreview"), "{t}");
+    assert!(t.contains("never expire"), "{t}");
+}
+
+#[test]
+fn a_bad_suppressions_file_is_rejected_whole() {
+    let d = two_files();
+    let s = TempDir::new().unwrap();
+    let run = |p: std::path::PathBuf| {
+        let mut o = opts(&d);
+        o.suppressions = Some(p);
+        scan(&o, vec![grepper()])
+    };
+
+    let good = entry(&"a".repeat(32), "accepted", None);
+    let mut weak = good.clone();
+    weak["justification"] = "ok".into();
+    let e = run(suppression_file(&s, &[good.clone(), weak])).unwrap_err();
+    assert!(
+        matches!(&e, ScanError::Suppressions(m) if m.contains("justification")),
+        "{e}"
+    );
+
+    let mut typo = good.clone();
+    typo.as_object_mut()
+        .unwrap()
+        .insert("expiry".into(), "2026-01-01".into());
+    assert!(matches!(
+        run(suppression_file(&s, &[typo])),
+        Err(ScanError::Suppressions(_))
+    ));
+
+    let mut no_author = good.clone();
+    no_author.as_object_mut().unwrap().remove("author");
+    assert!(matches!(
+        run(suppression_file(&s, &[no_author])),
+        Err(ScanError::Suppressions(_))
+    ));
+
+    let garbage = s.path().join("g.json");
+    fs::write(&garbage, "nope").unwrap();
+    assert!(matches!(run(garbage), Err(ScanError::Suppressions(_))));
+    assert!(matches!(
+        run(s.path().join("absent.json")),
+        Err(ScanError::Suppressions(_))
+    ));
+}
+
+#[test]
+fn suppressed_new_findings_are_not_counted_as_new() {
+    let d = repo();
+    commit(d.path(), "a.py", "def f(a):\n    return eval(a)\n");
+    feature(&d);
+    commit(d.path(), "b.py", "def g(b):\n    return eval(b)\n");
+    commit(d.path(), "c.py", "def h(c):\n    return eval(c) + 1\n");
+
+    let plain = scan(&pr(&d), vec![grepper()]).unwrap();
+    assert_eq!(count(&plain, "findings.new"), Measurement::Value(2.0));
+
+    let s = TempDir::new().unwrap();
+    let mut o = pr(&d);
+    o.suppressions = Some(suppression_file(
+        &s,
+        &[entry(
+            &fp_of(&plain, "b.py"),
+            "accepted",
+            Some("2099-01-01"),
+        )],
+    ));
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(count(&r, "findings.new"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "findings.new.high"), Measurement::Value(1.0));
+    let c = r.lifecycle.unwrap().classification.unwrap();
+    assert_eq!(c.counts.introduced, 2, "classification still sees both");
+}

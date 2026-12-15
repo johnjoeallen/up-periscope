@@ -91,6 +91,57 @@ execution error, and an incomplete baseline makes the analysis incomplete with
 the new / existing metrics **unavailable**. Calling everything "new" because
 the baseline was missing results would be wrong in the other direction too.
 
-Not yet implemented: previous successful analysis, previous release, a
-configured date, suppressions and accepted / false-positive states. Those need
-stored history (Phase 6) or the suppression model, which is the next slice.
+Not yet implemented: previous successful analysis, previous release and a
+configured date. They need stored history, which arrives with the server
+(Phase 6). `reopened` is reachable through the library only until then.
+
+## Suppressions
+
+`periscope scan --suppressions FILE` reads accepted findings, false positives
+and other suppressions:
+
+```json
+{ "suppressions": [ {
+    "fingerprint": "0123456789abcdef0123456789abcdef",
+    "status": "false_positive",
+    "justification": "generated parser; reviewed in SEC-123",
+    "author": "ann",
+    "created": "2026-01-10",
+    "expires": "2026-06-30",
+    "scope": "legacy/*"
+} ] }
+```
+
+- `fingerprint` is the finding's `fingerprint.id` from a report.
+- `status`: `accepted`, `false_positive`, `suppressed` or `under_review`.
+  The first three take the finding out of the active counts. `under_review`
+  records the decision in progress, and the finding still counts.
+- `justification` (at least 10 characters), `author` and `created` are
+  required. `expires` (the last day it applies) and `scope` (a path glob) are
+  optional. An entry without `expires` never expires, and the report says how
+  many applied suppressions are like that.
+- Unknown fields are rejected, so a misspelt `expires` cannot silently mean
+  "forever". Any invalid entry rejects the whole file (exit code 2) instead of
+  being half-applied.
+
+A suppression matches by fingerprint id, so it follows the finding through
+moves and reformatting, and **ends when the flagged code is edited** (the id
+changes). Edited-code matches in the lifecycle are only uncertain, and are
+never allowed to carry a suppression over.
+
+Suppressed findings are never deleted. They stay in every report, tagged with
+the decision; SARIF output carries them with a `suppressions` entry (kind
+`external`). `findings.*` and `findings.new*` count only active findings;
+`findings.suppressed` counts the rest. The report also lists:
+
+- **expired** suppressions, whose finding counts again;
+- **unused** suppressions that match nothing (the finding was fixed or its
+  code changed), which should be removed;
+- **overlapping** suppressions for one finding (the first listed applies);
+- the SHA-256 of the suppressions file and the date expiry was judged on, so a
+  change to the list is visible.
+
+What a suppression is *allowed* to do is policy, not scanning: whether a
+critical security finding may be suppressed, and who may add suppressions
+without review, are quality-gate rules (Phase 5). Until then a suppressions
+file is trusted input, and a pull request can edit it.

@@ -30,7 +30,8 @@ An incomplete snapshot's numbers may be missing contributions.
 | `duplication.density` / `.lines` / `.groups` | see Duplication |
 | `coverage.line` / `.branch` / `.function` | see Coverage; unavailable without a report |
 | `coverage.new_code` | coverage of changed executable lines; only for scans with `--base` |
-| `findings.total`, `.critical`, `.high`, `.medium`, `.low`, `.info` | engine findings by normalised severity |
+| `findings.total`, `.critical`, `.high`, `.medium`, `.low`, `.info` | *active* findings by normalised severity (suppressed ones excluded) |
+| `findings.suppressed`, `suppressions.expired`, `suppressions.unused` | only with `--suppressions`; see `docs/fingerprints.md` |
 | `findings.new` (and `.new.critical` … `.new.info`) | findings introduced or reopened relative to the baseline |
 | `findings.worsened`, `.affected`, `.existing`, `.resolved` | see `docs/fingerprints.md`; `worsened` is not counted in `findings.new` |
 

@@ -76,6 +76,10 @@ struct ScanArgs {
     /// Do not classify findings against a baseline.
     #[arg(long)]
     no_baseline: bool,
+    /// A JSON file of suppressions (accepted findings, false positives), each
+    /// with justification, author, date and optional expiry and scope.
+    #[arg(long)]
+    suppressions: Option<PathBuf>,
     /// Per-engine timeout in seconds.
     #[arg(long, default_value_t = 300)]
     timeout: u64,
@@ -124,11 +128,16 @@ fn run_scan(args: &ScanArgs) -> u8 {
         (_, _, true) => scanner::BaselineChoice::Disabled,
         _ => scanner::BaselineChoice::Auto,
     };
+    opts.suppressions.clone_from(&args.suppressions);
     opts.coverage.clone_from(&args.coverage);
     opts.exclude.clone_from(&args.exclude);
 
     let report = match scanner::scan(&opts, engines) {
         Ok(r) => r,
+        Err(e @ scanner::ScanError::Suppressions(_)) => {
+            eprintln!("periscope: {e}");
+            return exit::INVALID_CONFIG;
+        }
         Err(scanner::ScanError::UnknownEngine(e)) => {
             eprintln!("periscope: unknown engine {e:?}");
             return exit::INVALID_CONFIG;

@@ -20,6 +20,8 @@ pub enum ScanError {
     NoMergeBase { head: String, base: String },
     #[error("unknown engine {0:?}")]
     UnknownEngine(String),
+    #[error("suppressions: {0}")]
+    Suppressions(String),
     #[error("baseline: {0}")]
     Baseline(String),
     #[error("io: {0}")]
@@ -28,6 +30,10 @@ pub enum ScanError {
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
+    /// A JSON file of suppressions (accepted findings, false positives).
+    pub suppressions: Option<PathBuf>,
+    /// The date suppression expiry is judged against (UTC).
+    pub today: core_model::Date,
     /// What to compare findings against to tell new from existing.
     pub baseline: crate::BaselineChoice,
     pub repository: PathBuf,
@@ -58,6 +64,8 @@ impl ScanOptions {
         Self {
             repository: repository.into(),
             baseline: crate::BaselineChoice::default(),
+            suppressions: None,
+            today: today_utc(),
             head: "HEAD".into(),
             base: None,
             engines: None,
@@ -70,6 +78,15 @@ impl ScanOptions {
             duplication: periscope_duplication::Options::default(),
         }
     }
+}
+
+/// Today's date in UTC, from the system clock.
+#[must_use]
+pub fn today_utc() -> core_model::Date {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    core_model::Date::from_unix_secs(secs)
 }
 
 /// The diff scope of a pull-request-style scan.
@@ -108,6 +125,8 @@ pub struct ScanReport {
     pub coverage: Option<crate::CoverageSection>,
     /// New / existing / resolved against the baseline, when there is one.
     pub lifecycle: Option<crate::LifecycleSection>,
+    /// Suppressions applied, expired and unused, when a file was given.
+    pub suppressions: Option<crate::SuppressionSection>,
 }
 
 /// Runs a scan.
@@ -205,8 +224,29 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
     let root = ctx.root.clone();
     periscope_fingerprint::Fingerprinter::new(|p| std::fs::read_to_string(root.join(p)).ok())
         .fingerprint_all(&mut findings);
+    let suppressions = crate::suppressions::resolve(opts, &findings)?;
+    // Suppressed findings stay in the report but leave the active counts.
+    let active_mask: Vec<bool> = (0..findings.len())
+        .map(|i| {
+            suppressions
+                .as_ref()
+                .is_none_or(|s| !s.report.is_suppressed(i))
+        })
+        .collect();
+    let active: Vec<Finding>;
+    let counted: &[Finding] = if active_mask.iter().all(|a| *a) {
+        &findings
+    } else {
+        active = findings
+            .iter()
+            .zip(&active_mask)
+            .filter(|(_, a)| **a)
+            .map(|(f, _)| f.clone())
+            .collect();
+        &active
+    };
     let mut computed =
-        crate::metrics::compute(&ctx.root, &ctx.files, opts, &findings, changed.as_ref());
+        crate::metrics::compute(&ctx.root, &ctx.files, opts, counted, changed.as_ref());
 
     let lifecycle = crate::baseline::resolve(
         opts,
@@ -217,8 +257,11 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
         &findings,
     )?;
     if let Some(l) = &lifecycle {
-        crate::baseline::add_metrics(&mut computed.metrics, &findings, &l.section);
+        crate::baseline::add_metrics(&mut computed.metrics, &findings, &active_mask, &l.section);
         computed.reasons.extend(l.reasons.iter().cloned());
+    }
+    if let Some(sp) = &suppressions {
+        crate::suppressions::add_metrics(&mut computed.metrics, sp);
     }
 
     record.status = AnalysisStatus::Completed;
@@ -267,6 +310,7 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
         duplication: computed.duplication,
         coverage: computed.coverage,
         lifecycle: lifecycle.map(|l| l.section),
+        suppressions,
     })
 }
 
