@@ -1,13 +1,28 @@
-# Starter — replace with your app. Every app is deployed listening on 8080
-# (also handed to the container as $PORT, if your app prefers to read it) —
-# not configurable, so there's nothing to keep in sync.
-FROM nginx:alpine
-# Ignition's build passes these in; they're baked into the page below.
+# Multi-stage build of the single `periscope` binary.
+#   docker build --target check .   # fmt + clippy + tests (used by CI)
+#   docker build .                  # runtime image (what Ignition deploys)
+# Every app is deployed listening on 8080 (also handed over as $PORT).
+FROM rust:1.93-slim AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+FROM builder AS check
+RUN rustup component add rustfmt clippy \
+ && cargo fmt --all --check \
+ && cargo clippy --workspace --all-targets --locked -- -D warnings \
+ && cargo test --workspace --locked
+
+FROM builder AS build
+RUN cargo build --release --locked -p periscope
+
+FROM debian:bookworm-slim
+# Ignition's build passes these in; the binary shows them on its status page.
 ARG VERSION=dev
 ARG GIT_SHA=unknown
 ARG CHANNEL=local
-COPY index.html /usr/share/nginx/html/index.html
-RUN sed -i "s|__VERSION__|$VERSION|; s|__GIT_SHA__|$(printf '%s' "$GIT_SHA" | cut -c1-12)|; s|__CHANNEL__|$CHANNEL|" \
-      /usr/share/nginx/html/index.html
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+ENV VERSION=$VERSION GIT_SHA=$GIT_SHA CHANNEL=$CHANNEL
+COPY --from=build /src/target/release/periscope /usr/local/bin/periscope
 EXPOSE 8080
+ENTRYPOINT ["periscope"]
+CMD ["serve"]
