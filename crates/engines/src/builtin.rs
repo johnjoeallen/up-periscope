@@ -32,6 +32,7 @@ pub fn gitleaks() -> EngineDef {
             "0",
         ]),
         version_args: strings(&["version"]),
+        tested_version: Some("8.24.2".into()),
         output: OutputMode::File,
         parser: Parser::Sarif,
         ok_exit_codes: vec![0],
@@ -59,6 +60,7 @@ pub fn ruff() -> EngineDef {
             "{root}",
         ]),
         version_args: strings(&["--version"]),
+        tested_version: Some("0.17.7".into()),
         output: OutputMode::Stdout,
         parser: Parser::Sarif,
         ok_exit_codes: vec![0],
@@ -83,6 +85,7 @@ pub fn shellcheck() -> EngineDef {
         program: "shellcheck".into(),
         args: strings(&["--format=json1", "{files}"]),
         version_args: strings(&["--version"]),
+        tested_version: Some("0.10.0".into()),
         output: OutputMode::Stdout,
         parser: Parser::ShellcheckJson,
         // ShellCheck exits 1 when it reports findings.

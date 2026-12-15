@@ -28,6 +28,7 @@ fn sh(id: &str, script: &str) -> EngineDef {
         program: "sh".into(),
         args: vec!["-c".into(), script.into()],
         version_args: vec![],
+        tested_version: None,
         output: OutputMode::Stdout,
         parser: Parser::Sarif,
         ok_exit_codes: vec![0],
@@ -303,5 +304,126 @@ fn the_version_is_the_version_line_when_the_tool_prints_a_banner() {
     assert_eq!(
         run_engine(&e, &ctx(&d, &[])).version.as_deref(),
         Some("0.10.0")
+    );
+}
+
+#[test]
+fn version_is_found_in_the_shapes_tools_print_it() {
+    for (printed, want) in [
+        ("8.24.2\n", "8.24.2"),
+        ("ruff 0.17.7\n", "0.17.7"),
+        (
+            "ShellCheck - shell script analysis tool\nversion: 0.10.0\nlicense: GPL\n",
+            "0.10.0",
+        ),
+        // No number-like token: the first line, as printed.
+        ("\n  tool beta\n", "tool beta"),
+    ] {
+        let d = TempDir::new().unwrap();
+        let mut e = sh("fake", &emit(SARIF_ONE));
+        e.version_args = vec![
+            "-c".into(),
+            format!("printf '%s' '{}'", printed.replace('\'', "")),
+        ];
+        assert_eq!(
+            run_engine(&e, &ctx(&d, &[])).version.as_deref(),
+            Some(want),
+            "{printed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_version_other_than_the_tested_one_is_a_warning_not_a_failure() {
+    let d = TempDir::new().unwrap();
+    let mut e = sh("fake", &emit(SARIF_ONE));
+    e.version_args = vec!["-c".into(), "echo 1.2.3".into()];
+
+    e.tested_version = Some("1.2.3".into());
+    let run = run_engine(&e, &ctx(&d, &[]));
+    assert_eq!(run.status, EngineStatus::Performed);
+    assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+
+    e.tested_version = Some("1.2.4".into());
+    let run = run_engine(&e, &ctx(&d, &[]));
+    assert_eq!(run.status, EngineStatus::Performed, "still counts as run");
+    assert_eq!(run.warnings.len(), 1);
+    assert!(
+        run.warnings[0].contains("1.2.3") && run.warnings[0].contains("1.2.4"),
+        "{:?}",
+        run.warnings
+    );
+
+    // A tool that prints nothing for its version cannot be checked.
+    e.version_args = vec!["-c".into(), "true".into()];
+    let run = run_engine(&e, &ctx(&d, &[]));
+    assert_eq!(run.status, EngineStatus::Performed);
+    assert!(
+        run.warnings[0].contains("could not be determined"),
+        "{:?}",
+        run.warnings
+    );
+
+    // An engine with no tested version never warns.
+    e.tested_version = None;
+    assert!(run_engine(&e, &ctx(&d, &[])).warnings.is_empty());
+}
+
+// ---- the pinned tool versions agree everywhere ----------------------------------------
+
+fn workspace_file(rel: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// `KEY=value` lines (tools.env), or `ARG KEY=value` lines (Dockerfile).
+fn pinned(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let l = l.trim().strip_prefix("ARG ").unwrap_or(l.trim());
+        l.strip_prefix(key)?.strip_prefix('=').map(str::to_owned)
+    })
+}
+
+#[test]
+fn tool_versions_are_pinned_identically_in_the_installer_the_dockerfile_and_the_wrappers() {
+    let env = workspace_file("scripts/tools.env");
+    let docker = workspace_file("Dockerfile");
+    let tested = |def: crate::EngineDef| def.tested_version.expect("a builtin engine is pinned");
+
+    for (tool, def) in [
+        ("GITLEAKS", crate::builtin::gitleaks()),
+        ("RUFF", crate::builtin::ruff()),
+        ("SHELLCHECK", crate::builtin::shellcheck()),
+    ] {
+        let version =
+            pinned(&env, &format!("{tool}_VERSION")).unwrap_or_else(|| panic!("{tool}_VERSION"));
+        assert_eq!(tested(def), version, "{tool}: wrapper vs tools.env");
+        let url = pinned(&env, &format!("{tool}_URL")).unwrap_or_else(|| panic!("{tool}_URL"));
+        assert!(
+            url.starts_with("https://") && url.contains(&version),
+            "{tool}: url {url}"
+        );
+        let sum =
+            pinned(&env, &format!("{tool}_SHA256")).unwrap_or_else(|| panic!("{tool}_SHA256"));
+        assert!(
+            sum.len() == 64 && sum.chars().all(|c| c.is_ascii_hexdigit()),
+            "{tool}: {sum}"
+        );
+        // The Dockerfile pins what it installs; ShellCheck comes from apt there.
+        if tool != "SHELLCHECK" {
+            assert_eq!(
+                pinned(&docker, &format!("{tool}_VERSION")).as_deref(),
+                Some(version.as_str()),
+                "{tool}: Dockerfile vs tools.env"
+            );
+        }
+    }
+    let docker_sum = pinned(&docker, "GITLEAKS_SHA256").expect("Dockerfile pins gitleaks");
+    assert_eq!(
+        Some(docker_sum),
+        pinned(&env, "GITLEAKS_SHA256"),
+        "gitleaks checksum"
     );
 }

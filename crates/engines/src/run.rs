@@ -32,6 +32,9 @@ pub struct EngineRun {
     /// Results the engine produced that could not be imported. Non-empty
     /// means the engine's results are partial.
     pub issues: Vec<String>,
+    /// Things worth knowing that do not stop the engine counting, such as a
+    /// tool version this wrapper was not verified against.
+    pub warnings: Vec<String>,
     pub duration: Duration,
     pub exit_code: Option<i32>,
     pub stderr_tail: String,
@@ -45,6 +48,7 @@ impl EngineRun {
             status,
             findings: Vec::new(),
             issues: Vec::new(),
+            warnings: Vec::new(),
             duration: Duration::ZERO,
             exit_code: None,
             stderr_tail: String::new(),
@@ -117,6 +121,8 @@ fn run_inner(def: &EngineDef, ctx: &RunContext) -> EngineRun {
 
     let mut run = EngineRun::new(def, EngineStatus::Performed);
     run.version = version;
+    run.warnings
+        .extend(version_warning(def, run.version.as_deref()));
     run.exit_code = cap.code;
     run.stderr_tail = tail(&cap.stderr);
 
@@ -200,13 +206,38 @@ fn probe_version(def: &EngineDef, ctx: &RunContext) -> Result<Option<String>, St
     }
 }
 
-/// The version a tool printed: the value of a `version:` line when there is
-/// one (ShellCheck's first line is its name), otherwise the first line.
+/// The version a tool printed. Tools print it in different shapes (`8.24.2`,
+/// `ruff 0.17.7`, a banner and then `version: 0.10.0`), so this takes the first
+/// number-like token, preferring a `version:` line, and falls back to the first
+/// line when there is none.
 fn version_of(output: &str) -> Option<String> {
     let lines = || output.lines().map(str::trim).filter(|l| !l.is_empty());
+    let numeric = |line: &str| {
+        line.split_whitespace()
+            .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .map(str::to_owned)
+    };
     lines()
-        .find_map(|l| l.strip_prefix("version:").map(|v| v.trim().to_owned()))
+        .find(|l| l.starts_with("version:"))
+        .and_then(numeric)
+        .or_else(|| lines().find_map(numeric))
         .or_else(|| lines().next().map(str::to_owned))
+}
+
+fn version_warning(def: &EngineDef, found: Option<&str>) -> Option<String> {
+    let tested = def.tested_version.as_deref()?;
+    match found {
+        Some(v) if v == tested => None,
+        Some(v) => Some(format!(
+            "{} {v} was not verified; this release was tested with {tested}. \
+             Results may differ.",
+            def.program
+        )),
+        None => Some(format!(
+            "the version of {} could not be determined; this release was tested with {tested}",
+            def.program
+        )),
+    }
 }
 
 fn capture(
