@@ -33,16 +33,27 @@ struct File {
     suppressions: Vec<Suppression>,
 }
 
+/// `trusted` is the contents of `.periscope/suppressions.json` at the target
+/// commit, when a quality gate is in force. It replaces `--suppressions`, which
+/// the caller has already refused in that case.
 pub(crate) fn resolve(
     opts: &ScanOptions,
     findings: &[Finding],
+    trusted: Option<&[u8]>,
 ) -> Result<Option<SuppressionSection>, ScanError> {
-    let Some(path) = &opts.suppressions else {
-        return Ok(None);
+    let (name, (suppressions, sha)) = match (trusted, &opts.suppressions) {
+        (Some(bytes), _) => (
+            core_model_name(),
+            parse(bytes, core_model_name()).map_err(ScanError::Suppressions)?,
+        ),
+        (None, Some(path)) => {
+            let n = path.display().to_string();
+            (n, load(path)?)
+        }
+        (None, None) => return Ok(None),
     };
-    let (suppressions, sha) = load(path)?;
     let report = apply(findings, &suppressions, opts.today)
-        .map_err(|e| ScanError::Suppressions(format!("{}: {e}", path.display())))?;
+        .map_err(|e| ScanError::Suppressions(format!("{name}: {e}")))?;
     Ok(Some(SuppressionSection {
         file_sha256: sha,
         today: opts.today,
@@ -51,12 +62,22 @@ pub(crate) fn resolve(
     }))
 }
 
+fn core_model_name() -> String {
+    format!(
+        "{} at the target commit",
+        periscope_policy::SUPPRESSIONS_PATH
+    )
+}
+
 fn load(path: &Path) -> Result<(Vec<Suppression>, String), ScanError> {
     let bytes = std::fs::read(path)
         .map_err(|e| ScanError::Suppressions(format!("cannot read {}: {e}", path.display())))?;
-    let file: File = serde_json::from_slice(&bytes)
-        .map_err(|e| ScanError::Suppressions(format!("{}: {e}", path.display())))?;
-    let sha = Sha256::digest(&bytes)
+    parse(&bytes, path.display().to_string()).map_err(ScanError::Suppressions)
+}
+
+fn parse(bytes: &[u8], name: String) -> Result<(Vec<Suppression>, String), String> {
+    let file: File = serde_json::from_slice(bytes).map_err(|e| format!("{name}: {e}"))?;
+    let sha = Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();

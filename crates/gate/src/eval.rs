@@ -20,6 +20,79 @@ pub struct Subject {
     pub target_commit: Option<CommitSha>,
     /// Set when the merge result must have been analysed too.
     pub prospective_merge_tree: Option<TreeHash>,
+    /// The pull request does not merge cleanly into its target. It cannot
+    /// pass, whatever the numbers say.
+    pub merge_conflicts: bool,
+    /// Facts about the policy files, taken from Git like the commits.
+    pub policy: PolicyState,
+}
+
+impl Subject {
+    /// A plain commit, with no pull request and no policy facts.
+    #[must_use]
+    pub fn commit(source_commit: CommitSha) -> Self {
+        Self {
+            source_commit,
+            target_commit: None,
+            prospective_merge_tree: None,
+            merge_conflicts: false,
+            policy: PolicyState::default(),
+        }
+    }
+}
+
+/// The directory whose contents are the policy: `.periscope/repo.yaml` and
+/// anything added beside it later. Matched without regard to case, so a
+/// differently-cased copy cannot slip past on a case-insensitive checkout.
+pub const POLICY_DIR: &str = ".periscope";
+
+/// What a change does to the policy files (P1§22): policy is never changed
+/// in the same breath as the code it would judge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PolicyChange {
+    #[default]
+    None,
+    /// Only policy files changed: the quality gate does not apply, a human
+    /// must approve.
+    PolicyOnly { paths: Vec<String> },
+    /// Policy files and other files changed together: not approvable.
+    Mixed {
+        policy_paths: Vec<String>,
+        other_files: usize,
+    },
+}
+
+impl PolicyChange {
+    /// Classifies the paths changed by a pull request. Pass paths from a diff
+    /// made *without* rename detection, so moving a policy file out of the
+    /// directory shows up as the policy path it left.
+    #[must_use]
+    pub fn classify(changed: &[String]) -> Self {
+        let is_policy = |p: &str| {
+            let p = p.trim_start_matches("./").to_ascii_lowercase();
+            p == POLICY_DIR || p.starts_with(".periscope/")
+        };
+        let policy: Vec<String> = changed.iter().filter(|p| is_policy(p)).cloned().collect();
+        let other = changed.len() - policy.len();
+        match (policy.is_empty(), other) {
+            (true, _) => Self::None,
+            (false, 0) => Self::PolicyOnly { paths: policy },
+            (false, n) => Self::Mixed {
+                policy_paths: policy,
+                other_files: n,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PolicyState {
+    pub change: PolicyChange,
+    /// Set when the target branch's policy could not be used (it does not
+    /// parse, or conflicts with the organisation's). The verdict then needs a
+    /// human; it can never pass on its own.
+    pub target_policy_problem: Option<String>,
 }
 
 /// What happened to one engine in the analysis.
@@ -52,6 +125,8 @@ pub fn evaluate(gate: &Gate, subject: &Subject, evidence: Evidence<'_>) -> GateR
         });
     };
     let raise = |r: GateResult| CheckOutcome::Raises(r);
+    // A policy-only change is judged by a human, not by the quality gate.
+    let policy_only = matches!(subject.policy.change, PolicyChange::PolicyOnly { .. });
 
     // The gate itself.
     let errors = gate.validate();
@@ -90,22 +165,32 @@ pub fn evaluate(gate: &Gate, subject: &Subject, evidence: Evidence<'_>) -> GateR
     }
 
     // The analysis ran to completion.
-    match a.status {
-        AnalysisStatus::Completed => push("analysis status", CheckOutcome::Ok, "completed".into()),
-        AnalysisStatus::Failed => push(
-            "analysis status",
-            raise(if req.fail_on_analysis_error {
-                GateResult::Error
-            } else {
-                GateResult::Incomplete
-            }),
-            "the analysis failed".into(),
-        ),
-        s => push(
-            "analysis status",
-            raise(GateResult::Incomplete),
-            format!("the analysis is {s:?}, not completed"),
-        ),
+    if policy_only {
+        push(
+            "quality gate",
+            CheckOutcome::Ok,
+            "not applied: the change touches policy files only".into(),
+        );
+    } else {
+        match a.status {
+            AnalysisStatus::Completed => {
+                push("analysis status", CheckOutcome::Ok, "completed".into())
+            }
+            AnalysisStatus::Failed => push(
+                "analysis status",
+                raise(if req.fail_on_analysis_error {
+                    GateResult::Error
+                } else {
+                    GateResult::Incomplete
+                }),
+                "the analysis failed".into(),
+            ),
+            s => push(
+                "analysis status",
+                raise(GateResult::Incomplete),
+                format!("the analysis is {s:?}, not completed"),
+            ),
+        }
     }
 
     // The evidence is about this subject.
@@ -132,12 +217,25 @@ pub fn evaluate(gate: &Gate, subject: &Subject, evidence: Evidence<'_>) -> GateR
         );
     }
     check_target(&mut push, req.require_current_target_commit, subject, a);
+    if subject.target_commit.is_some() && subject.merge_conflicts {
+        push(
+            "merge",
+            raise(GateResult::Fail),
+            "the pull request does not merge cleanly into its target".into(),
+        );
+    }
+    for c in policy_checks(&subject.policy) {
+        push(c.name, c.outcome, c.detail);
+    }
 
     // The engines the policy requires actually ran.
-    check_engines(&mut push, gate, evidence.engines);
+    if !policy_only {
+        check_engines(&mut push, gate, evidence.engines);
+    }
 
     // The analysis is complete.
     match (&a.completeness, req.require_complete_analysis) {
+        _ if policy_only => {}
         (Completeness::Complete, _) => {
             push("analysis completeness", CheckOutcome::Ok, "complete".into());
         }
@@ -160,7 +258,7 @@ pub fn evaluate(gate: &Gate, subject: &Subject, evidence: Evidence<'_>) -> GateR
             CheckOutcome::Raises(GateResult::Error | GateResult::Stale)
         )
     });
-    let rules = if untrustworthy {
+    let rules = if untrustworthy || policy_only {
         Vec::new()
     } else {
         gate.rules
@@ -210,6 +308,50 @@ pub fn evaluate(gate: &Gate, subject: &Subject, evidence: Evidence<'_>) -> GateR
         checks,
         rules,
     }
+}
+
+/// The checks that follow from where the policy came from and what the change
+/// does to it. Used by [`evaluate`] and by [`GateReport::without_gate`].
+pub(crate) fn policy_checks(state: &PolicyState) -> Vec<Check> {
+    let mut out = Vec::new();
+    if let Some(problem) = &state.target_policy_problem {
+        out.push(Check {
+            name: "policy source",
+            outcome: CheckOutcome::Raises(GateResult::ReviewRequired),
+            detail: format!(
+                "the target branch's policy could not be used ({problem}); \
+                 judged by the organisation policy alone, and a human must decide"
+            ),
+        });
+    }
+    out.push(match &state.change {
+        PolicyChange::None => Check {
+            name: "policy change",
+            outcome: CheckOutcome::Ok,
+            detail: "no policy files changed".into(),
+        },
+        PolicyChange::PolicyOnly { paths } => Check {
+            name: "policy change",
+            outcome: CheckOutcome::Raises(GateResult::ReviewRequired),
+            detail: format!(
+                "only policy files changed ({}): manual approval by a policy owner is required",
+                paths.join(", ")
+            ),
+        },
+        PolicyChange::Mixed {
+            policy_paths,
+            other_files,
+        } => Check {
+            name: "policy change",
+            outcome: CheckOutcome::Raises(GateResult::Fail),
+            detail: format!(
+                "policy files ({}) changed together with {other_files} other file(s); \
+                 a policy change must be a pull request of its own",
+                policy_paths.join(", ")
+            ),
+        },
+    });
+    out
 }
 
 fn check_engines(

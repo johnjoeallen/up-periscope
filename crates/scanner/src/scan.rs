@@ -20,6 +20,8 @@ pub enum ScanError {
     NoMergeBase { head: String, base: String },
     #[error("unknown engine {0:?}")]
     UnknownEngine(String),
+    #[error("policy: {0}")]
+    Policy(String),
     #[error("suppressions: {0}")]
     Suppressions(String),
     #[error("baseline: {0}")]
@@ -30,6 +32,12 @@ pub enum ScanError {
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
+    /// The organisation's policy file. Independently managed: it is read from
+    /// this path, never from the repository being scanned.
+    pub policy_base: Option<PathBuf>,
+    /// The repository's name, which policy exceptions are scoped to. Defaults
+    /// to the directory name.
+    pub repository_name: Option<String>,
     /// A JSON file of suppressions (accepted findings, false positives).
     pub suppressions: Option<PathBuf>,
     /// The date suppression expiry is judged against (UTC).
@@ -64,6 +72,8 @@ impl ScanOptions {
         Self {
             repository: repository.into(),
             baseline: crate::BaselineChoice::default(),
+            policy_base: None,
+            repository_name: None,
             suppressions: None,
             today: today_utc(),
             head: "HEAD".into(),
@@ -127,6 +137,8 @@ pub struct ScanReport {
     pub lifecycle: Option<crate::LifecycleSection>,
     /// Suppressions applied, expired and unused, when a file was given.
     pub suppressions: Option<crate::SuppressionSection>,
+    /// The quality gate verdict, for pull-request scans under a policy.
+    pub gate: Option<crate::GateSection>,
 }
 
 /// Runs a scan.
@@ -136,6 +148,7 @@ pub struct ScanReport {
 /// the checkout cannot be written. Engine failures are *not* errors: they are
 /// recorded in the report and make its completeness `Incomplete`.
 pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, ScanError> {
+    let available: Vec<String> = engines.iter().map(|e| e.id.clone()).collect();
     let selected: Vec<EngineDef> = match &opts.engines {
         None => engines,
         Some(ids) => ids
@@ -192,6 +205,24 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
             )
         }
     };
+    // The gate's policy comes from the target branch, decided before anything
+    // from the change under review is run or read.
+    let plan = scope
+        .as_ref()
+        .map(|sc| crate::gate::plan(opts, &repo, sc, &available))
+        .transpose()?;
+    let patched;
+    let opts = match plan.as_ref().and_then(|p| p.baseline.clone()) {
+        Some(b) => {
+            patched = ScanOptions {
+                baseline: b,
+                ..opts.clone()
+            };
+            &patched
+        }
+        None => opts,
+    };
+
     let mut record = AnalysisRecord::requested(
         RepositoryId::new(),
         head_is_name(&opts.head).then(|| opts.head.clone()),
@@ -224,7 +255,11 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
     let root = ctx.root.clone();
     periscope_fingerprint::Fingerprinter::new(|p| std::fs::read_to_string(root.join(p)).ok())
         .fingerprint_all(&mut findings);
-    let suppressions = crate::suppressions::resolve(opts, &findings)?;
+    let suppressions = crate::suppressions::resolve(
+        opts,
+        &findings,
+        plan.as_ref().and_then(|p| p.suppressions.as_deref()),
+    )?;
     // Suppressed findings stay in the report but leave the active counts.
     let active_mask: Vec<bool> = (0..findings.len())
         .map(|i| {
@@ -281,6 +316,9 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
         complete: record.completeness.is_complete(),
     };
 
+    let gate =
+        plan.and_then(|p| crate::gate::evaluate(p, &record, &snapshot, &outcome, scope.as_ref()));
+
     let summaries = outcome
         .runs
         .iter()
@@ -311,13 +349,24 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
         coverage: computed.coverage,
         lifecycle: lifecycle.map(|l| l.section),
         suppressions,
+        gate,
     })
 }
 
-/// The process exit code for a report. Quality-gate outcomes (1 and 5) are
-/// added in Phase 5; until then a scan is either complete or not.
+/// The process exit code for a report. A scan under a quality gate exits by
+/// the gate's verdict; otherwise it is complete or not.
 #[must_use]
 pub fn exit_code(report: &ScanReport) -> u8 {
+    use periscope_gate::GateResult;
+    if let Some(g) = &report.gate {
+        return match g.report.result {
+            GateResult::Pass => exit::OK,
+            GateResult::Fail => exit::GATE_FAILED,
+            GateResult::ReviewRequired => exit::REVIEW_REQUIRED,
+            GateResult::Incomplete | GateResult::Stale => exit::INCOMPLETE,
+            GateResult::Error => exit::EXECUTION_ERROR,
+        };
+    }
     match &report.analysis.completeness {
         Completeness::Complete => exit::OK,
         Completeness::Incomplete(_) | Completeness::Unknown => exit::INCOMPLETE,
