@@ -756,6 +756,16 @@ name = "periscope"
 version = "0.0.0"
 
 [[package]]
+name = "periscope-engines"
+version = "0.0.0"
+dependencies = [
+ "core-model",
+ "periscope-sarif",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "periscope-git"
 version = "0.0.0"
 dependencies = [
