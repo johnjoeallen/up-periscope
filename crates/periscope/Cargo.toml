@@ -1,0 +1,11 @@
+[package]
+name = "periscope"
+description = "Open-source code quality, security analysis and AI-assisted code review platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

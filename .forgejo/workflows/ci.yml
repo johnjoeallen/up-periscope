@@ -1,0 +1,24 @@
+# Format, lint and test on every push to a branch and every pull request.
+# Runs inside the Dockerfile's `check` stage, so CI and local builds agree
+# and the job image only needs the Docker CLI.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: docker-cli
+    steps:
+      - name: Prepare job tools
+        run: apk add --no-cache nodejs
+
+      - uses: actions/checkout@v4
+
+      - name: fmt, clippy, test
+        run: docker build --target check .
