@@ -1,0 +1,16 @@
+[package]
+name = "periscope-duplication"
+description = "Token-based code duplication detection across files and modules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+core-model = { path = "../core-model" }
+periscope-structure = { path = "../structure" }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

@@ -7,11 +7,13 @@
 mod analyse;
 mod lang;
 mod lines;
+mod tokens;
 
 pub use analyse::{
     analyse, FileStructure, FunctionKind, FunctionMetrics, StructureError, TypeInfo,
 };
 pub use lines::LineCounts;
+pub use tokens::{tokenise, Token};
 
 #[cfg(test)]
 mod tests;

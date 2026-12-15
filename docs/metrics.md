@@ -76,3 +76,32 @@ An `else if` does not deepen nesting.
   to last line.
 - **Parameters** is the number of declared parameters, including `self` and
   receivers declared in the parameter list. Go method receivers are not counted.
+
+## Duplication
+
+Token-based, over Tree-sitter tokens with comments removed, so whitespace,
+formatting and comment differences never hide a clone.
+
+- **Exact** mode compares token text. **Normalised** mode (the default)
+  abstracts identifiers and literals, so renamed variables and changed
+  constants still match.
+- A **duplicated block** is a run of at least `min_tokens` tokens (default 100)
+  spanning at least `min_lines` lines (default 10) that occurs at least twice,
+  within one file or across files and modules. Blocks that are copies of one
+  another form a **group**; every participating location is reported.
+- A **duplicated line** is a line holding at least one token of a duplicated
+  block. **Density** is duplicated lines divided by code lines, as a
+  percentage.
+- Overlapping repeats within one file (periodic code) are not reported.
+- Files matching an exclusion glob (generated or third-party code) are
+  skipped and listed. Files with no parser are skipped and listed; neither
+  makes the result incomplete.
+- A file that cannot be tokenised (too large, too deeply nested) makes the
+  result **incomplete**: it may hold duplication that was not found.
+- A window repeated more than `max_occurrences` times (default 32) is sampled
+  with one occurrence per file, which still finds clones between files but not
+  every pair. The result is then flagged **truncated** and incomplete.
+- Density is **unavailable** (not zero) when there are no code lines or the
+  result is incomplete.
+- Detection is purely syntactic: it does not know whether two blocks are
+  semantically equivalent.
