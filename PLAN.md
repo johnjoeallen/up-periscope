@@ -81,13 +81,62 @@ Each phase ends with something runnable and tested. Earlier phases carry the tru
 - **Mandatory tests:** the Branch A / Branch B scenario, stale commit, failed engine, missing coverage, PR weakening its own policy (P1§42).
 - **Exit:** the whole mandatory scenario list passes. This phase gates everything after it.
 
-### Phase 6 — Server, API, auth, workers (P1§27–28, §33–35, §38)
-- Axum REST `/api/v1` with OpenAPI, pagination and filtering. Gate queries are keyed by analysis id.
-- Local users, API tokens, service accounts, then OIDC. RBAC enforced identically across API, UI and AI tools.
-- Postgres-backed job queue, worker registration, isolation, timeouts, recovery of interrupted jobs.
-- Provenance verification so that forged submissions can't authorise a merge.
-- Audit log. Health, readiness and Prometheus metrics. Graceful shutdown.
-- **Exit:** single-server deployment via Compose, with remote workers.
+### Phase 6 — Server, API, auth, ingest (P1§27–28, §33–35, §38)
+
+**Status:** not started. Milestone 1 (Phases 0–5) is complete: `periscope scan` runs
+locally, writes a JSON report and exits by gate verdict. Nothing is stored yet.
+
+**Model.** The server holds *projects*. A project is a repository, identified by a
+name and a canonical repository URI, under an organisation and optional groups
+(the Phase 1 schema). **CI runs the scanner against its checkout and uploads the
+result**; the server stores it and the UI visualises it. Server-side workers that
+clone and scan on their own come later (Phase 7), and use the same stored format.
+
+**Two kinds of scan, both stored:**
+
+| Trigger | Command | Purpose |
+|---|---|---|
+| Pull request | `scan --head <sha> --base <target>` | gate verdict, new-code findings |
+| Push to a branch | `scan --head <sha>` | branch history, trends, whole-code-base figures |
+
+**Slices (one PR each):**
+
+1. **Report schema and storage.** Migrations for findings, metric snapshots, engine
+   runs, gate reports and suppressions, immutable like `analyses` (the database
+   refuses edits). A versioned report format, with a compatibility test against
+   fixtures. Store functions with tests against a throwaway Postgres.
+2. **Project identity in the report.** The report records the repository URI
+   (from the checkout's remote, or `--repo-uri`), the head and base refs as the CI
+   knows them, and the scanner version. Projects get a canonical URI so
+   `git@host:org/repo.git` and `https://host/org/repo` are one project.
+3. **Push-scan gating.** A branch push has no `--base`, so no target to take the
+   policy from. Rule: use `.periscope/repo.yaml` from the commit's **parent**, so a
+   commit cannot loosen the gate that judges it. A root commit has no gate.
+4. **Server and ingest.** `periscope server`: Axum, `POST /api/v1/analyses`,
+   read endpoints (projects, branches, analyses, findings, metrics, gate),
+   pagination and filtering, OpenAPI. Gate queries are keyed by analysis id.
+5. **Tokens and authorisation.** A token per project (hashed at rest, scoped to
+   write analyses for that project only), and local users with read access. RBAC
+   enforced identically across API and UI. OIDC and service accounts after.
+6. **Server-side verification.** The server never trusts an uploaded verdict. It
+   re-evaluates the gate from the uploaded metrics and the policy it obtains for
+   the target commit, and records its own result next to the client's. A mismatch
+   is flagged and the server's result wins. The report's commit, tree and engine
+   statuses are validated for internal consistency. A forged submission cannot
+   authorise a merge.
+7. **Client upload.** `periscope scan ... --server URL --token T` scans and uploads;
+   `periscope upload report.json` sends a saved report (so scan and upload can run
+   in different CI jobs). A failed upload exits non-zero and says so: never a
+   silent success. Retries are idempotent (same analysis id is accepted once).
+8. **Operations.** Audit log, health and readiness, Prometheus metrics, graceful
+   shutdown, a Compose deployment.
+
+- **Exit:** a CI job on this repo uploads PR and `main` scans to a single-server
+  deployment, and the stored gate verdict for a PR equals what `scan` printed.
+
+**Later (not in Phase 6):** the server handing CI the stored target-branch analysis
+as the baseline, so a PR scan no longer rescans the target; remote workers and the
+Postgres job queue (Phase 7 with providers).
 
 ### Phase 7 — Git providers & PR analysis (P1§24–25)
 - Forgejo and Gitea first, since this repo uses Forgejo. Then GitHub, GitLab and Bitbucket.
@@ -140,6 +189,11 @@ Each phase ends with something runnable and tested. Earlier phases carry the tru
 4. **Glue scripts:** plain shell for now. Weir can be revisited later, and per P1§41 every glue task has to work as shell anyway.
 
 5. **UI (Phase 10):** server-rendered Askama (or Maud) templates, with htmx and `hx-boost` so navigation feels like a single-page app. Assets are vendored and embedded with `rust-embed`, so there is no Node or any JS build step. Every URL stays a real, linkable, server-rendered page showing its commit and analysis id. Hidden iframes were considered and rejected: they break history, hide HTTP errors and conflict with a strict CSP.
+
+6. **Who runs scans (Phase 6):** CI runs the scanner and uploads the report; the server stores and serves it. Server-side workers are later and reuse the stored format.
+7. **Project identity:** a project is a repository identified by a canonical URI, written to by a per-project token. The server re-evaluates every gate itself and never records an uploaded verdict as authoritative.
+8. **Policy for push scans:** `.periscope/repo.yaml` from the commit's parent. Policy for PR scans is the target branch's (decided earlier).
+9. **Runtime images (to do):** the deployed image stays small. A separate `scan` image carries `git`, gitleaks, ruff and shellcheck. Git objects written by the trial merge must go to a scratch object directory, and `safe.directory` must be set per command, so a read-only mounted checkout works.
 
 ### UI templating options considered
 | Option | Fit |
