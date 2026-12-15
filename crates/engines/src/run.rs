@@ -188,10 +188,7 @@ fn probe_version(def: &EngineDef, ctx: &RunContext) -> Result<Option<String>, St
         ctx,
         Duration::from_secs(10),
     ) {
-        Ok(c) if c.code == Some(0) => Ok(String::from_utf8_lossy(&c.stdout)
-            .lines()
-            .next()
-            .map(|l| l.trim().to_owned())),
+        Ok(c) if c.code == Some(0) => Ok(version_of(&String::from_utf8_lossy(&c.stdout))),
         Ok(c) => Err(format!(
             "{} --version failed (exit {:?})",
             def.program, c.code
@@ -201,6 +198,15 @@ fn probe_version(def: &EngineDef, ctx: &RunContext) -> Result<Option<String>, St
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The version a tool printed: the value of a `version:` line when there is
+/// one (ShellCheck's first line is its name), otherwise the first line.
+fn version_of(output: &str) -> Option<String> {
+    let lines = || output.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines()
+        .find_map(|l| l.strip_prefix("version:").map(|v| v.trim().to_owned()))
+        .or_else(|| lines().next().map(str::to_owned))
 }
 
 fn capture(
