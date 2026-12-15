@@ -43,6 +43,7 @@ for name in ("gitleaks", "ruff", "shellcheck"):
     assert e["status"]["state"] == "performed", (name, e["status"])
     assert e["findings"] > 0, f"{name} found nothing in a fixture with known problems"
     assert not e["issues"], (name, e["issues"])
+    assert not e["warnings"], f"{name} is not the pinned version: {e['warnings']}"
 snap = r["snapshot"]["metrics"]
 assert snap["source.lines"]["value"] == 3, snap["source.lines"]
 assert snap["coverage.line"]["value"] == 50.0, snap["coverage.line"]
