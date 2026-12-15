@@ -17,7 +17,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-CI runs the same checks with `docker build --target check .`.
+The `store` tests need PostgreSQL and fail, rather than skip, without it:
+
+```sh
+docker run -d --rm --name periscope-test-pg -p 55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
+export PERISCOPE_TEST_DATABASE_URL=postgres://postgres@localhost:55432/postgres
+```
+
+CI runs the same checks, with its own throwaway PostgreSQL, via `docker build --target check .`.
 
 ## Principles
 

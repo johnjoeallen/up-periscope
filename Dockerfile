@@ -8,13 +8,17 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
 FROM builder AS check
-# The git crate's tests drive the git CLI.
-RUN apt-get update && apt-get install -y --no-install-recommends git \
- && rm -rf /var/lib/apt/lists/*
-RUN rustup component add rustfmt clippy \
- && cargo fmt --all --check \
- && cargo clippy --workspace --all-targets --locked -- -D warnings \
- && cargo test --workspace --locked
+# git: the git crate's tests drive the git CLI. postgresql: the store tests
+# run against a throwaway cluster, which cannot run as root.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git postgresql \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup component add rustfmt clippy \
+ && useradd --create-home ci && chown -R ci /src
+COPY scripts/ci-check.sh /usr/local/bin/ci-check.sh
+USER ci
+ENV CARGO_HOME=/home/ci/.cargo
+RUN ci-check.sh
 
 FROM builder AS build
 RUN cargo build --release --locked -p periscope
