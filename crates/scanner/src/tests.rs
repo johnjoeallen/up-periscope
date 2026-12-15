@@ -1,0 +1,276 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use core_model::{AnalysisKind, Completeness, EngineStatus};
+use periscope_engines::{EngineDef, OutputMode, Parser};
+use tempfile::TempDir;
+
+use crate::{
+    exit, exit_code, render_json, render_sarif, render_terminal, scan, ScanError, ScanOptions,
+};
+
+fn git(dir: &Path, args: &[&str]) {
+    let st = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?}");
+}
+
+fn commit(dir: &Path, file: &str, content: &str) {
+    fs::write(dir.join(file), content).unwrap();
+    git(dir, &["add", file]);
+    git(dir, &["commit", "-q", "-m", file]);
+}
+
+fn repo() -> TempDir {
+    let d = TempDir::new().unwrap();
+    git(d.path(), &["init", "-q", "-b", "main"]);
+    commit(d.path(), "a.txt", "committed\n");
+    d
+}
+
+fn sh(id: &str, script: &str) -> EngineDef {
+    EngineDef {
+        id: id.into(),
+        program: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        version_args: vec![],
+        output: OutputMode::Stdout,
+        parser: Parser::Sarif,
+        ok_exit_codes: vec![0],
+        languages: vec![],
+        file_extensions: vec![],
+        categories: vec![],
+        requires_build: false,
+        requires_whole_project: false,
+        supports_incremental: false,
+    }
+}
+
+const SARIF: &str = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fake"}},"results":[
+ {"ruleId":"r1","level":"error","message":{"text":"bad thing"},
+  "locations":[{"physicalLocation":{"artifactLocation":{"uri":"a.txt"},"region":{"startLine":1}}}]}]}]}"#;
+
+fn emitting(id: &str) -> EngineDef {
+    sh(id, &format!("cat <<'EOF'\n{SARIF}\nEOF"))
+}
+
+fn opts(d: &TempDir) -> ScanOptions {
+    let mut o = ScanOptions::new(d.path());
+    o.timeout = Duration::from_secs(10);
+    o
+}
+
+#[test]
+fn complete_scan_reports_findings_and_pins_the_commit() {
+    let d = repo();
+    let r = scan(&opts(&d), vec![emitting("fake")]).unwrap();
+    assert_eq!(exit_code(&r), exit::OK);
+    assert_eq!(r.findings.len(), 1);
+    assert!(matches!(r.analysis.kind, AnalysisKind::Commit));
+    assert!(r.analysis.completeness.is_complete());
+    assert_eq!(r.analysis.source_branch, None, "HEAD is not a branch name");
+}
+
+#[test]
+fn analyses_the_committed_revision_not_the_work_tree() {
+    let d = repo();
+    // Uncommitted edits and untracked files must be invisible to engines.
+    fs::write(d.path().join("a.txt"), "DIRTY\n").unwrap();
+    fs::write(d.path().join("secret.txt"), "x").unwrap();
+    let engine = sh(
+        "probe",
+        &format!("grep -qx committed a.txt && [ ! -e secret.txt ] && cat <<'EOF'\n{SARIF}\nEOF"),
+    );
+    let r = scan(&opts(&d), vec![engine]).unwrap();
+    assert_eq!(
+        r.engines[0].status,
+        EngineStatus::Performed,
+        "{:?}",
+        r.engines[0].status
+    );
+}
+
+#[test]
+fn scanning_an_older_commit_analyses_that_commit() {
+    let d = repo();
+    let first = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(d.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    commit(d.path(), "a.txt", "newer\n");
+    let mut o = opts(&d);
+    o.head = first.trim().to_owned();
+    let engine = sh(
+        "probe",
+        &format!("grep -qx committed a.txt && cat <<'EOF'\n{SARIF}\nEOF"),
+    );
+    let r = scan(&o, vec![engine]).unwrap();
+    assert_eq!(r.analysis.source_commit.as_str(), first.trim());
+    assert_eq!(r.engines[0].status, EngineStatus::Performed);
+    assert_eq!(
+        r.analysis.source_branch, None,
+        "a bare commit is not a branch name"
+    );
+}
+
+#[test]
+fn failed_engine_makes_the_scan_incomplete_and_nonzero() {
+    let d = repo();
+    let r = scan(&opts(&d), vec![emitting("good"), sh("bad", "exit 5")]).unwrap();
+    assert_eq!(exit_code(&r), exit::INCOMPLETE);
+    assert!(matches!(
+        r.analysis.completeness,
+        Completeness::Incomplete(_)
+    ));
+    assert_eq!(
+        r.findings.len(),
+        1,
+        "good engine's findings are still reported"
+    );
+}
+
+#[test]
+fn optional_engines_do_not_block() {
+    let d = repo();
+    let mut o = opts(&d);
+    o.required = Some(vec!["good".into()]);
+    let r = scan(&o, vec![emitting("good"), sh("bad", "exit 5")]).unwrap();
+    assert_eq!(exit_code(&r), exit::OK);
+    assert!(!r.engines[1].required);
+    assert!(
+        matches!(r.engines[1].status, EngineStatus::Failed(_)),
+        "still recorded"
+    );
+}
+
+#[test]
+fn engine_selection_and_unknown_engine() {
+    let d = repo();
+    let mut o = opts(&d);
+    o.engines = Some(vec!["b".into()]);
+    let r = scan(&o, vec![emitting("a"), emitting("b")]).unwrap();
+    assert_eq!(r.engines.len(), 1);
+    assert_eq!(r.engines[0].engine, "b");
+
+    o.engines = Some(vec!["nope".into()]);
+    assert!(matches!(
+        scan(&o, vec![emitting("a")]),
+        Err(ScanError::UnknownEngine(_))
+    ));
+}
+
+#[test]
+fn base_binds_the_scan_to_merge_base_and_prospective_merge() {
+    let d = repo();
+    git(d.path(), &["checkout", "-q", "-b", "feature"]);
+    commit(d.path(), "f.txt", "f\n");
+    git(d.path(), &["checkout", "-q", "main"]);
+    commit(d.path(), "m.txt", "m\n");
+    git(d.path(), &["checkout", "-q", "feature"]);
+
+    let mut o = opts(&d);
+    o.base = Some("main".into());
+    let r = scan(&o, vec![emitting("fake")]).unwrap();
+    let AnalysisKind::PullRequest(m) = &r.analysis.kind else {
+        panic!("expected PR analysis")
+    };
+    assert_eq!(m.target_branch, "main");
+    assert!(m.prospective_merge_tree.is_some());
+    let scope = r.scope.as_ref().unwrap();
+    assert_eq!(
+        scope.changed_files,
+        ["f.txt"],
+        "diff is against the merge base"
+    );
+    assert!(!scope.merge_conflicts);
+    assert!(render_terminal(&r).contains("mergebase"));
+}
+
+#[test]
+fn conflicting_merge_is_visible_in_the_report() {
+    let d = repo();
+    git(d.path(), &["checkout", "-q", "-b", "feature"]);
+    commit(d.path(), "a.txt", "feature\n");
+    git(d.path(), &["checkout", "-q", "main"]);
+    commit(d.path(), "a.txt", "main\n");
+    git(d.path(), &["checkout", "-q", "feature"]);
+    let mut o = opts(&d);
+    o.base = Some("main".into());
+    let r = scan(&o, vec![emitting("fake")]).unwrap();
+    assert!(r.scope.as_ref().unwrap().merge_conflicts);
+    assert!(render_terminal(&r).contains("CONFLICTS"));
+}
+
+#[test]
+fn bad_revision_is_an_error_not_a_report() {
+    let d = repo();
+    let mut o = opts(&d);
+    o.head = "no-such-branch".into();
+    assert!(matches!(
+        scan(&o, vec![emitting("fake")]),
+        Err(ScanError::Git(_))
+    ));
+    let not_a_repo = TempDir::new().unwrap();
+    assert!(scan(&opts(&not_a_repo), vec![emitting("fake")]).is_err());
+}
+
+#[test]
+fn renderers_state_the_revision_and_completeness() {
+    let d = repo();
+    let r = scan(&opts(&d), vec![emitting("good"), sh("bad", "exit 5")]).unwrap();
+    let t = render_terminal(&r);
+    assert!(t.contains(r.analysis.source_commit.as_str()));
+    assert!(t.contains("INCOMPLETE"));
+    assert!(t.contains("FAILED"));
+    assert!(t.contains("bad thing"));
+
+    let j: serde_json::Value = serde_json::from_str(&render_json(&r).unwrap()).unwrap();
+    assert_eq!(j["analysis"]["completeness"]["state"], "incomplete");
+    assert_eq!(j["engines"][1]["status"]["state"], "failed");
+
+    let s: serde_json::Value = serde_json::from_str(&render_sarif(&r).unwrap()).unwrap();
+    assert_eq!(s["version"], "2.1.0");
+
+    let ok = scan(&opts(&d), vec![emitting("good")]).unwrap();
+    assert!(render_terminal(&ok).contains("result: COMPLETE"));
+}
+
+#[test]
+fn config_hash_changes_with_the_configuration() {
+    let d = repo();
+    let a = scan(&opts(&d), vec![emitting("e")])
+        .unwrap()
+        .analysis
+        .config_hash;
+    let b = scan(&opts(&d), vec![emitting("e")])
+        .unwrap()
+        .analysis
+        .config_hash;
+    assert_eq!(a, b);
+    let mut o = opts(&d);
+    o.required = Some(vec![]);
+    assert_ne!(
+        a,
+        scan(&o, vec![emitting("e")]).unwrap().analysis.config_hash
+    );
+}

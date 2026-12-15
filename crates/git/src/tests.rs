@@ -156,3 +156,54 @@ fn changed_files_and_diff() {
     assert_eq!(files, ["a.txt", "new.txt"]);
     assert!(r.diff(&base, &head).unwrap().contains("+changed"));
 }
+
+#[test]
+fn export_writes_the_commit_not_the_work_tree() {
+    let (d, r) = init();
+    fs::create_dir_all(d.path().join("sub")).unwrap();
+    commit_file(d.path(), "sub/run.sh", "#!/bin/sh\n", "script");
+    git(d.path(), &["update-index", "--chmod=+x", "sub/run.sh"]);
+    git(d.path(), &["commit", "-q", "-m", "exec"]);
+    std::os::unix::fs::symlink("/etc/passwd", d.path().join("link")).unwrap();
+    git(d.path(), &["add", "link"]);
+    git(d.path(), &["commit", "-q", "-m", "link"]);
+    let head = r.resolve("HEAD").unwrap();
+    // Dirty the work tree afterwards: it must not leak into the export.
+    fs::write(d.path().join("a.txt"), "DIRTY\n").unwrap();
+    fs::write(d.path().join("untracked.txt"), "x").unwrap();
+
+    let out = TempDir::new().unwrap();
+    let rep = r.export(&head, out.path(), 1 << 20).unwrap();
+    assert_eq!(
+        fs::read_to_string(out.path().join("a.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(!out.path().join("untracked.txt").exists());
+    assert!(
+        !out.path().join("link").exists(),
+        "symlinks are not materialised"
+    );
+    assert!(rep.skipped.contains(&("link".to_owned(), "symlink")));
+    let mut files = rep.files.clone();
+    files.sort();
+    assert_eq!(files, ["a.txt", "sub/run.sh"]);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(out.path().join("sub/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0o111
+    );
+}
+
+#[test]
+fn export_skips_oversized_files() {
+    let (_d, r) = init();
+    let head = r.resolve("HEAD").unwrap();
+    let out = TempDir::new().unwrap();
+    let rep = r.export(&head, out.path(), 2).unwrap();
+    assert!(rep.files.is_empty());
+    assert_eq!(rep.skipped, [("a.txt".to_owned(), "too large")]);
+}

@@ -1,32 +1,139 @@
-//! The `periscope` binary. Subcommands are added phase by phase; for now it
-//! only reports its version and serves a placeholder status page so the
-//! deployment pipeline has something to run.
+//! The `periscope` binary. Subcommands are added phase by phase: `scan` runs
+//! the standalone scanner; `serve` is a placeholder status page until the
+//! real server lands (Phase 6).
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use scanner::{exit, ScanOptions};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Parser)]
+#[command(
+    name = "periscope",
+    version,
+    about = "Code quality and security analysis"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Analyse a revision of a local Git repository.
+    Scan(ScanArgs),
+    /// Serve the status page (placeholder until the server lands).
+    Serve,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    Terminal,
+    Json,
+    Sarif,
+}
+
+#[derive(clap::Args)]
+struct ScanArgs {
+    /// Repository to analyse.
+    #[arg(long, default_value = ".")]
+    repository: PathBuf,
+    /// Revision to analyse. The exact commit is exported from Git, so
+    /// uncommitted changes are never analysed.
+    #[arg(long, default_value = "HEAD")]
+    head: String,
+    /// Target revision. Binds the analysis to the merge base and prospective
+    /// merge, as for a pull request.
+    #[arg(long)]
+    base: Option<String>,
+    /// Engines to run (comma-separated). Default: all built-in engines.
+    #[arg(long, value_delimiter = ',')]
+    engines: Option<Vec<String>>,
+    /// Engines that must succeed (comma-separated). Default: every selected
+    /// engine, so a missing tool makes the analysis incomplete.
+    #[arg(long, value_delimiter = ',')]
+    require: Option<Vec<String>>,
+    /// Per-engine timeout in seconds.
+    #[arg(long, default_value_t = 300)]
+    timeout: u64,
+    #[arg(long, value_enum, default_value = "terminal")]
+    format: Format,
+    /// Write the report here instead of standard output.
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("--version" | "version") => {
-            println!("periscope {VERSION}");
-            ExitCode::SUCCESS
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(if e.use_stderr() {
+                exit::INVALID_CONFIG
+            } else {
+                exit::OK
+            });
         }
-        Some("serve") => match serve() {
+    };
+    match cli.command {
+        Command::Scan(args) => ExitCode::from(run_scan(&args)),
+        Command::Serve => match serve() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("periscope: {e}");
                 ExitCode::FAILURE
             }
         },
-        _ => {
-            eprintln!("usage: periscope <version|serve>");
-            ExitCode::from(2)
-        }
     }
+}
+
+fn run_scan(args: &ScanArgs) -> u8 {
+    let engines = periscope_engines::builtin_engines();
+    let mut opts = ScanOptions::new(&args.repository);
+    opts.head.clone_from(&args.head);
+    opts.base.clone_from(&args.base);
+    opts.engines.clone_from(&args.engines);
+    opts.required.clone_from(&args.require);
+    opts.timeout = Duration::from_secs(args.timeout);
+
+    let report = match scanner::scan(&opts, engines) {
+        Ok(r) => r,
+        Err(scanner::ScanError::UnknownEngine(e)) => {
+            eprintln!("periscope: unknown engine {e:?}");
+            return exit::INVALID_CONFIG;
+        }
+        Err(e) => {
+            eprintln!("periscope: {e}");
+            return exit::EXECUTION_ERROR;
+        }
+    };
+    let rendered = match args.format {
+        Format::Terminal => Ok(scanner::render_terminal(&report)),
+        Format::Json => scanner::render_json(&report),
+        Format::Sarif => scanner::render_sarif(&report),
+    };
+    let text = match rendered {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("periscope: cannot render report: {e}");
+            return exit::EXECUTION_ERROR;
+        }
+    };
+    let written = match &args.output {
+        Some(path) => std::fs::write(path, &text),
+        None => std::io::stdout().write_all(text.as_bytes()),
+    };
+    if let Err(e) = written {
+        eprintln!("periscope: cannot write report: {e}");
+        return exit::EXECUTION_ERROR;
+    }
+    scanner::exit_code(&report)
 }
 
 fn env_or(key: &str, default: &str) -> String {

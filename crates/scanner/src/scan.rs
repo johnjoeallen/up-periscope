@@ -1,0 +1,247 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use core_model::{
+    AnalysisKind, AnalysisRecord, AnalysisStatus, CommitSha, Completeness, EngineStatus, Finding,
+    MergeRevisions, RepositoryId, TreeHash,
+};
+use periscope_engines::{run_all, EngineDef, RunContext};
+use periscope_git::{GitError, MergeOutcome, Repo};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::exit;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScanError {
+    #[error("git: {0}")]
+    Git(#[from] GitError),
+    #[error("{head} and {base} share no history, so there is no merge base")]
+    NoMergeBase { head: String, base: String },
+    #[error("unknown engine {0:?}")]
+    UnknownEngine(String),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub repository: PathBuf,
+    /// The revision to analyse (a ref name or commit).
+    pub head: String,
+    /// A target revision. When set the analysis is bound to the merge base
+    /// and the prospective merge, as for a pull request.
+    pub base: Option<String>,
+    /// Engines to run, by id. `None` runs every engine supplied.
+    pub engines: Option<Vec<String>>,
+    /// Engines whose success is mandatory. `None` makes every selected
+    /// engine mandatory, so nothing silently succeeds.
+    pub required: Option<Vec<String>>,
+    pub timeout: Duration,
+    pub concurrency: usize,
+    pub max_file_bytes: u64,
+}
+
+impl ScanOptions {
+    #[must_use]
+    pub fn new(repository: impl Into<PathBuf>) -> Self {
+        Self {
+            repository: repository.into(),
+            head: "HEAD".into(),
+            base: None,
+            engines: None,
+            required: None,
+            timeout: Duration::from_secs(300),
+            concurrency: 4,
+            max_file_bytes: 50 * 1024 * 1024,
+        }
+    }
+}
+
+/// The diff scope of a pull-request-style scan.
+#[derive(Debug, Clone, Serialize)]
+pub struct Scope {
+    pub base_commit: CommitSha,
+    pub merge_base: CommitSha,
+    pub merge_conflicts: bool,
+    pub changed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineSummary {
+    pub engine: String,
+    pub version: Option<String>,
+    pub status: EngineStatus,
+    pub findings: usize,
+    /// Results the engine produced that could not be imported.
+    pub issues: Vec<String>,
+    pub duration_ms: u128,
+    pub required: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScanReport {
+    pub analysis: AnalysisRecord,
+    pub tree: TreeHash,
+    pub scope: Option<Scope>,
+    /// Paths present in the revision that were not analysed, and why.
+    pub skipped_paths: Vec<(String, String)>,
+    pub engines: Vec<EngineSummary>,
+    pub findings: Vec<Finding>,
+}
+
+/// Runs a scan.
+///
+/// # Errors
+/// Fails if the revisions cannot be resolved, an engine name is unknown, or
+/// the checkout cannot be written. Engine failures are *not* errors: they are
+/// recorded in the report and make its completeness `Incomplete`.
+pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, ScanError> {
+    let selected: Vec<EngineDef> = match &opts.engines {
+        None => engines,
+        Some(ids) => ids
+            .iter()
+            .map(|id| {
+                engines
+                    .iter()
+                    .find(|e| &e.id == id)
+                    .cloned()
+                    .ok_or_else(|| ScanError::UnknownEngine(id.clone()))
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let required: Vec<String> = opts
+        .required
+        .clone()
+        .unwrap_or_else(|| selected.iter().map(|e| e.id.clone()).collect());
+
+    let repo = Repo::open(&opts.repository)?;
+    let head = repo.resolve(&opts.head)?;
+    let tree = repo.tree_of(&head)?;
+
+    let (kind, scope) = match &opts.base {
+        None => (AnalysisKind::Commit, None),
+        Some(base_rev) => {
+            let base = repo.resolve(base_rev)?;
+            let merge_base =
+                repo.merge_base(&base, &head)?
+                    .ok_or_else(|| ScanError::NoMergeBase {
+                        head: opts.head.clone(),
+                        base: base_rev.clone(),
+                    })?;
+            let merged = repo.prospective_merge(&base, &head)?;
+            let (merge_tree, conflicts) = match merged {
+                MergeOutcome::Clean(t) => (Some(t), false),
+                MergeOutcome::Conflicted => (None, true),
+            };
+            let changed_files = repo.changed_files(&merge_base, &head)?;
+            (
+                AnalysisKind::PullRequest(MergeRevisions {
+                    target_branch: base_rev.clone(),
+                    target_commit: base.clone(),
+                    merge_base: merge_base.clone(),
+                    prospective_merge_tree: merge_tree,
+                }),
+                Some(Scope {
+                    base_commit: base,
+                    merge_base,
+                    merge_conflicts: conflicts,
+                    changed_files,
+                }),
+            )
+        }
+    };
+    let mut record = AnalysisRecord::requested(
+        RepositoryId::new(),
+        head_is_name(&opts.head).then(|| opts.head.clone()),
+        head.clone(),
+        kind,
+        config_hash(opts, &selected, &required),
+        hash(b"no-gate"),
+    );
+
+    // Analyse exactly the pinned revision, exported from Git's object store.
+    let work = tempfile::tempdir()?;
+    let root = work.path().join("src");
+    let scratch = work.path().join("out");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&scratch)?;
+    let exported = repo.export(&head, &root, opts.max_file_bytes)?;
+
+    record.status = AnalysisStatus::Running;
+    let ctx = RunContext {
+        root,
+        scratch,
+        files: exported.files,
+        timeout: opts.timeout,
+        max_output: 256 * 1024 * 1024,
+    };
+    let required_refs: Vec<&str> = required.iter().map(String::as_str).collect();
+    let outcome = run_all(&selected, &required_refs, &ctx, opts.concurrency);
+
+    record.status = AnalysisStatus::Completed;
+    record.completeness = outcome.completeness.clone();
+
+    let summaries = outcome
+        .runs
+        .iter()
+        .map(|r| EngineSummary {
+            engine: r.engine.clone(),
+            version: r.version.clone(),
+            status: r.status.clone(),
+            findings: r.findings.len(),
+            issues: r.issues.clone(),
+            duration_ms: r.duration.as_millis(),
+            required: required.contains(&r.engine),
+        })
+        .collect();
+    let findings = outcome.runs.into_iter().flat_map(|r| r.findings).collect();
+
+    Ok(ScanReport {
+        analysis: record,
+        tree,
+        scope,
+        skipped_paths: exported
+            .skipped
+            .into_iter()
+            .map(|(p, why)| (p, why.to_owned()))
+            .collect(),
+        engines: summaries,
+        findings,
+    })
+}
+
+/// The process exit code for a report. Quality-gate outcomes (1 and 5) are
+/// added in Phase 5; until then a scan is either complete or not.
+#[must_use]
+pub fn exit_code(report: &ScanReport) -> u8 {
+    match &report.analysis.completeness {
+        Completeness::Complete => exit::OK,
+        Completeness::Incomplete(_) | Completeness::Unknown => exit::INCOMPLETE,
+    }
+}
+
+fn head_is_name(head: &str) -> bool {
+    head != "HEAD" && head.parse::<CommitSha>().is_err()
+}
+
+fn hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Identifies the analysis configuration: which engines, which are mandatory
+/// and their declared invocations, so a change to any of them is visible.
+fn config_hash(opts: &ScanOptions, engines: &[EngineDef], required: &[String]) -> String {
+    let mut s = String::new();
+    for e in engines {
+        s.push_str(&format!("{}|{}|{:?}\n", e.id, e.program, e.args));
+    }
+    s.push_str(&format!(
+        "required={required:?};timeout={}",
+        opts.timeout.as_secs()
+    ));
+    hash(s.as_bytes())
+}
