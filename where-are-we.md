@@ -89,9 +89,9 @@ More detail: [what each mode reports](docs/usage.md), [metric definitions](docs/
 ## Known limits
 
 - Linux only in practice; the install script is x86_64 only.
-- Pull-request scans write to the repository's object store and are refused on
-  repositories owned by another user. Neither works on a read-only or
-  bind-mounted checkout yet (a fix is in review).
+- Pull-request scans write to the repository's object store, and Git refuses
+  repositories owned by another user. So a read-only or bind-mounted checkout
+  does not work yet (a fix is in review).
 - A `--base` scan runs the analysers twice (target and head).
 - Only the committed files at the scanned commit are checked for secrets, not
   Git history.
@@ -100,7 +100,7 @@ More detail: [what each mode reports](docs/usage.md), [metric definitions](docs/
 - Ruff runs with its defaults, so its security rules are off.
 - Coverage formats Istanbul, coverage.py and LLVM, and the Opengrep analyser,
   are not supported.
-- Newer-code duplication and complexity deltas are not computed.
+- Duplication and complexity are not measured on new code only.
 - The CI example and the Forgejo workflows other than `ci.yml` have not been
   proven end to end on a runner.
 
