@@ -1,4 +1,4 @@
-# Quality gates as code: `quality.yaml`
+# Quality gates as code: `.periscope/repo.yaml`
 
 A policy is a version-controlled YAML file that declares what a good analysis
 looks like. `periscope-policy` parses and validates it, and combines a *base*
@@ -91,13 +91,64 @@ explanation shows it. The last day counts. Afterwards the rule is enforced
 again and the lapse is returned in `expired_exceptions`. An exception for a
 rule that does not exist is an error. Exceptions change the gate's digest.
 
+## Where policy lives
+
+| Policy | Location |
+|---|---|
+| Organisation (base) | Independently managed, outside any project. `periscope scan --policy-base FILE` for now; server configuration later. |
+| Repository | `.periscope/repo.yaml`, read from the **merge target's commit**. |
+| Suppressions under a gate | `.periscope/suppressions.json`, also from the target commit. |
+
+`repo.yaml` is one file for everything a repository configures. The quality
+gate is its `quality-gate` section; other sections (engines, exclusions,
+coverage, AI, integrations) are added as they are designed. Unknown sections
+are rejected today, so a typo cannot silently do nothing.
+
 ## Trust
 
 `periscope-policy` never reads a file or a clock. The caller supplies the texts
-and the date, which is where the trust decision lives: the base policy must
-come from an independently managed source, and the repository policy must be
-the copy on the **target** branch, not the one in the pull request under
-review. If a pull request edits `quality.yaml` or the suppressions file, that
-edit takes effect only after it is merged. Wiring that into `scan` and the
-provider integrations is the next slice. The hash of each policy text is kept
-in `Resolved::sources` for the audit trail.
+and the date, which is where the trust decision lives. `scan --base` makes it:
+
+- The repository policy is the copy on the **target** branch, never the pull
+  request's and never the working tree. A pull request cannot loosen the gate
+  that judges it.
+- With a gate in force, `--suppressions` is refused. Suppressions come from
+  `.periscope/suppressions.json` on the target, so a pull request cannot hide
+  its own findings.
+- The hash of each policy text is recorded (`policy.sources`) for the audit
+  trail.
+
+### Changing the policy
+
+A pull request that changes anything under `.periscope/` (matched without
+regard to case, and without rename detection, so moving or deleting a file is
+a change to it) is a policy change:
+
+| The pull request changes | Result |
+|---|---|
+| only `.periscope/` files | `REVIEW_REQUIRED` (exit 5). The quality gate is **not** applied; a person with authority approves. Never an automatic pass. A stale or inconsistent analysis still outranks this. |
+| `.periscope/` files and anything else | `FAIL` (exit 1). Not approvable: split the pull request. |
+| neither | the normal gate, using the target branch's policy |
+
+The approval itself is a human step in the Git provider (required reviewers or
+CODEOWNERS on `.periscope/`); Periscope refuses to wave the change through
+and says why. Enforcing who may approve arrives with the provider integration.
+
+### When the target's policy cannot be used
+
+- **No `repo.yaml` and no organisation policy:** there is no gate; a local scan
+  reports completeness only.
+- **No `repo.yaml`, organisation policy present:** judged by the organisation
+  policy alone. Adding the first `repo.yaml` is a policy change and needs review.
+- **`repo.yaml` does not parse, or conflicts with the organisation policy**
+  (for example the organisation has since made a rule mandatory): judged by the
+  organisation policy alone and never better than `REVIEW_REQUIRED`. With no
+  organisation policy to fall back on the result is `ERROR`. The pull request
+  that repairs the file is a policy-only change, so it is not deadlocked.
+- A resolved gate with no rules is not a policy, so it does not pass anything.
+- A pull request that does not merge cleanly into its target fails.
+
+### Exit codes
+
+0 passed (or no gate, and complete) · 1 gate failed · 2 invalid configuration ·
+3 incomplete or stale · 4 execution error, or no usable gate · 5 review required.

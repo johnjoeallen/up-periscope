@@ -1,6 +1,6 @@
 [package]
 name = "periscope-policy"
-description = "Quality gates as code: parse, validate and resolve quality.yaml policies with inheritance"
+description = "Quality gates as code: parse, validate and resolve policy files with inheritance"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

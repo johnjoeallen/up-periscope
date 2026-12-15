@@ -20,7 +20,7 @@ mod model;
 mod report;
 mod validate;
 
-pub use eval::{evaluate, EngineRun, Evidence, Subject};
+pub use eval::{evaluate, EngineRun, Evidence, PolicyChange, PolicyState, Subject, POLICY_DIR};
 pub use model::{Action, Condition, Expr, Gate, Operator, Requirements, Rule, WhenUnavailable};
 pub use report::{
     Check, CheckOutcome, ConditionExplanation, ExprExplanation, GateReport, GateResult, Outcome,

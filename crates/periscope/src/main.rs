@@ -80,6 +80,15 @@ struct ScanArgs {
     /// with justification, author, date and optional expiry and scope.
     #[arg(long)]
     suppressions: Option<PathBuf>,
+    /// The organisation's policy file (YAML). It must come from outside the
+    /// repository being scanned. With --base, the repository's own policy is
+    /// read from .periscope/repo.yaml on the target branch's commit.
+    #[arg(long)]
+    policy_base: Option<PathBuf>,
+    /// The repository's name, which policy exceptions are scoped to (default:
+    /// the directory name).
+    #[arg(long)]
+    repo_name: Option<String>,
     /// Per-engine timeout in seconds.
     #[arg(long, default_value_t = 300)]
     timeout: u64,
@@ -129,12 +138,14 @@ fn run_scan(args: &ScanArgs) -> u8 {
         _ => scanner::BaselineChoice::Auto,
     };
     opts.suppressions.clone_from(&args.suppressions);
+    opts.policy_base.clone_from(&args.policy_base);
+    opts.repository_name.clone_from(&args.repo_name);
     opts.coverage.clone_from(&args.coverage);
     opts.exclude.clone_from(&args.exclude);
 
     let report = match scanner::scan(&opts, engines) {
         Ok(r) => r,
-        Err(e @ scanner::ScanError::Suppressions(_)) => {
+        Err(e @ (scanner::ScanError::Suppressions(_) | scanner::ScanError::Policy(_))) => {
             eprintln!("periscope: {e}");
             return exit::INVALID_CONFIG;
         }

@@ -144,6 +144,51 @@ pub struct GateReport {
 }
 
 impl GateReport {
+    /// A report for a subject with no gate to evaluate: either no policy
+    /// applies, or none could be built. A policy-only change still needs
+    /// review, a mixed one still fails, and a missing gate with nothing
+    /// else to say is an `Error`, never a pass.
+    #[must_use]
+    pub fn without_gate(
+        subject: &Subject,
+        analysis_id: AnalysisId,
+        analysed_commit: &CommitSha,
+        reason: &str,
+    ) -> Self {
+        let mut checks = crate::eval::policy_checks(&subject.policy);
+        checks.insert(
+            0,
+            Check {
+                name: "gate definition",
+                outcome: CheckOutcome::Raises(GateResult::Error),
+                detail: reason.to_owned(),
+            },
+        );
+        // A policy change is judged by people regardless of whether a gate
+        // could be built, so it takes precedence over the missing gate.
+        let result = match &subject.policy.change {
+            crate::eval::PolicyChange::PolicyOnly { .. } => GateResult::ReviewRequired,
+            crate::eval::PolicyChange::Mixed { .. } => GateResult::Fail,
+            crate::eval::PolicyChange::None => GateResult::Error,
+        };
+        if matches!(
+            subject.policy.change,
+            crate::eval::PolicyChange::PolicyOnly { .. }
+        ) {
+            checks.remove(0);
+        }
+        Self {
+            result,
+            gate: "none".into(),
+            gate_digest: String::new(),
+            subject: subject.clone(),
+            analysis_id,
+            analysed_commit: analysed_commit.clone(),
+            checks,
+            rules: Vec::new(),
+        }
+    }
+
     /// Whether this report is a passing verdict *for exactly this subject*.
     /// A held `Pass` is useless for any other commit, target or merge tree.
     #[must_use]

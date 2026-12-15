@@ -501,11 +501,7 @@ fn verdict(res: &crate::Resolved, metrics: &[(&str, f64)], engines: &[&str]) -> 
             status: EngineStatus::Performed,
         })
         .collect();
-    let subject = Subject {
-        source_commit: sha('a'),
-        target_commit: None,
-        prospective_merge_tree: None,
-    };
+    let subject = Subject::commit(sha('a'));
     evaluate(
         &res.gate,
         &subject,

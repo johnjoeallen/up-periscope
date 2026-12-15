@@ -1,6 +1,6 @@
 //! Quality gates as code (P1§22).
 //!
-//! A [`Policy`] is one `quality.yaml`. [`resolve`] combines an optional
+//! A [`Policy`] is one policy file (`.periscope/repo.yaml`, or an organisation's). [`resolve`] combines an optional
 //! *base* policy (an organisation's) with an optional *repository* policy
 //! into the [`periscope_gate::Gate`] that is evaluated. The combination can
 //! only tighten what the base made mandatory:
@@ -18,6 +18,13 @@
 
 mod parse;
 mod resolve;
+
+/// Where a repository's policy lives, read from the target branch's commit.
+pub const POLICY_PATH: &str = ".periscope/repo.yaml";
+/// Suppressions that apply under a gate live beside it, so they share its
+/// protection: a pull request cannot change them without being a policy-only
+/// change.
+pub const SUPPRESSIONS_PATH: &str = ".periscope/suppressions.json";
 
 pub use parse::{
     AnalysisSection, BaselineSpec, Exception, MergeSection, Policy, PolicyError, PolicyRule,

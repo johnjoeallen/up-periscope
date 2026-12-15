@@ -8,7 +8,7 @@ use core_model::{
 
 use crate::{
     evaluate, Action, Condition, EngineRun, Evidence, Expr, Gate, GateError, GateResult, Operator,
-    Outcome, Requirements, Rule, Subject, WhenUnavailable,
+    Outcome, PolicyChange, PolicyState, Requirements, Rule, Subject, WhenUnavailable,
 };
 
 fn sha(c: char) -> CommitSha {
@@ -75,11 +75,7 @@ fn incomplete(f: &mut Fixture) {
 }
 
 fn subject(commit: char) -> Subject {
-    Subject {
-        source_commit: sha(commit),
-        target_commit: None,
-        prospective_merge_tree: None,
-    }
+    Subject::commit(sha(commit))
 }
 
 fn cond(metric: &str, operator: Operator, value: f64) -> Expr {
@@ -433,9 +429,9 @@ fn a_moved_target_invalidates_a_pull_request_pass() {
     let mut f = analysed('a', GOOD);
     pull_request(&mut f, 'd', Some('e'));
     let subj = |target, merge| Subject {
-        source_commit: sha('a'),
         target_commit: Some(sha(target)),
         prospective_merge_tree: Some(tree(merge)),
+        ..subject('a')
     };
     let ok = evaluate(&standard(), &subj('d', 'e'), f.evidence());
     assert_eq!(ok.result, GateResult::Pass, "{:?}", ok.explain());
@@ -455,9 +451,9 @@ fn a_moved_target_invalidates_a_pull_request_pass() {
 #[test]
 fn an_analysis_that_never_considered_the_target_cannot_authorise_a_merge() {
     let subj = Subject {
-        source_commit: sha('a'),
         target_commit: Some(sha('d')),
         prospective_merge_tree: Some(tree('e')),
+        ..subject('a')
     };
     // A plain branch analysis.
     let plain = analysed('a', GOOD);
@@ -875,4 +871,206 @@ fn engine_strictness_can_be_relaxed_only_through_the_gate() {
         evaluate(&g, &subject('a'), ev(&[])).result,
         GateResult::Pass
     );
+}
+
+// ---- policy files, merge conflicts -----------------------------------------------------
+
+fn paths(p: &[&str]) -> Vec<String> {
+    p.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn with_policy(change: PolicyChange, problem: Option<&str>) -> Subject {
+    Subject {
+        policy: PolicyState {
+            change,
+            target_policy_problem: problem.map(str::to_owned),
+        },
+        ..subject('a')
+    }
+}
+
+#[test]
+fn changed_paths_are_classified_as_policy_only_mixed_or_none() {
+    assert_eq!(
+        PolicyChange::classify(&paths(&["src/a.py"])),
+        PolicyChange::None
+    );
+    assert_eq!(PolicyChange::classify(&[]), PolicyChange::None);
+    assert_eq!(
+        PolicyChange::classify(&paths(&[".periscope/repo.yaml"])),
+        PolicyChange::PolicyOnly {
+            paths: paths(&[".periscope/repo.yaml"])
+        }
+    );
+    assert!(matches!(
+        PolicyChange::classify(&paths(&[".periscope/repo.yaml", "src/a.py"])),
+        PolicyChange::Mixed { other_files: 1, .. }
+    ));
+    // The whole directory is policy, including files that do not exist yet.
+    assert!(matches!(
+        PolicyChange::classify(&paths(&[".periscope/suppressions.json"])),
+        PolicyChange::PolicyOnly { .. }
+    ));
+    // Case and a leading ./ do not hide it.
+    for p in [
+        ".Periscope/repo.yaml",
+        ".PERISCOPE/x",
+        "./.periscope/repo.yaml",
+    ] {
+        assert!(
+            matches!(
+                PolicyChange::classify(&paths(&[p])),
+                PolicyChange::PolicyOnly { .. }
+            ),
+            "{p}"
+        );
+    }
+    // Lookalikes are not.
+    for p in [
+        ".periscope-old/x",
+        "docs/.periscope/repo.yaml",
+        ".periscopes",
+        "periscope/repo.yaml",
+    ] {
+        assert_eq!(
+            PolicyChange::classify(&paths(&[p])),
+            PolicyChange::None,
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn a_policy_only_change_needs_review_and_skips_the_quality_gate() {
+    // The metrics would fail the gate; they are not looked at.
+    let f = analysed('a', BAD);
+    let subj = with_policy(
+        PolicyChange::PolicyOnly {
+            paths: paths(&[".periscope/repo.yaml"]),
+        },
+        None,
+    );
+    let r = evaluate(&standard(), &subj, f.evidence());
+    assert_eq!(r.result, GateResult::ReviewRequired);
+    assert!(r.rules.is_empty(), "the quality gate does not apply");
+    assert!(!r.authorises(&subj), "only a pass authorises");
+    assert!(
+        r.explain().iter().any(|l| l.contains("manual approval")),
+        "{:?}",
+        r.explain()
+    );
+
+    // It does not even need the analysis to be complete.
+    let mut g = analysed('a', GOOD);
+    incomplete(&mut g);
+    assert_eq!(
+        evaluate(&standard(), &subj, g.evidence()).result,
+        GateResult::ReviewRequired
+    );
+
+    // But the verdict is still for the right commit and sound evidence.
+    let stale = analysed('b', GOOD);
+    assert_eq!(
+        evaluate(&standard(), &subj, stale.evidence()).result,
+        GateResult::Stale
+    );
+    let mut broken = analysed('a', GOOD);
+    broken.snapshot.commit = sha('c');
+    assert_eq!(
+        evaluate(&standard(), &subj, broken.evidence()).result,
+        GateResult::Error
+    );
+}
+
+#[test]
+fn policy_changed_together_with_code_fails_and_cannot_be_approved() {
+    let f = analysed('a', GOOD);
+    let subj = with_policy(
+        PolicyChange::Mixed {
+            policy_paths: paths(&[".periscope/repo.yaml"]),
+            other_files: 3,
+        },
+        None,
+    );
+    let r = evaluate(&standard(), &subj, f.evidence());
+    assert_eq!(
+        r.result,
+        GateResult::Fail,
+        "even though every metric is fine"
+    );
+    assert!(!r.authorises(&subj));
+    assert!(r
+        .explain()
+        .iter()
+        .any(|l| l.contains("pull request of its own")));
+    assert_eq!(r.rules.len(), 2, "the rules are still shown");
+}
+
+#[test]
+fn an_unusable_target_policy_can_never_pass() {
+    let f = analysed('a', GOOD);
+    let subj = with_policy(PolicyChange::None, Some("line 3: bad yaml"));
+    let r = evaluate(&standard(), &subj, f.evidence());
+    assert_eq!(r.result, GateResult::ReviewRequired);
+    assert!(r.explain().iter().any(|l| l.contains("bad yaml")));
+    // A genuine violation still outranks the review request.
+    let bad = analysed('a', BAD);
+    assert_eq!(
+        evaluate(&standard(), &subj, bad.evidence()).result,
+        GateResult::Fail
+    );
+}
+
+#[test]
+fn a_pull_request_that_does_not_merge_cleanly_fails() {
+    let mut f = analysed('a', GOOD);
+    pull_request(&mut f, 'd', None);
+    let subj = Subject {
+        target_commit: Some(sha('d')),
+        merge_conflicts: true,
+        ..subject('a')
+    };
+    let r = evaluate(&standard(), &subj, f.evidence());
+    assert_eq!(r.result, GateResult::Fail);
+    assert!(r
+        .explain()
+        .iter()
+        .any(|l| l.contains("does not merge cleanly")));
+    // The same without conflicts passes.
+    let ok = Subject {
+        merge_conflicts: false,
+        ..subj
+    };
+    assert_eq!(
+        evaluate(&standard(), &ok, f.evidence()).result,
+        GateResult::Pass
+    );
+}
+
+#[test]
+fn without_a_gate_a_policy_change_is_still_judged_and_nothing_else_passes() {
+    let (id, c) = (analysed('a', GOOD).analysis.id, sha('a'));
+    let only = with_policy(
+        PolicyChange::PolicyOnly {
+            paths: paths(&[".periscope/repo.yaml"]),
+        },
+        None,
+    );
+    let r = crate::GateReport::without_gate(&only, id, &c, "no policy applies");
+    assert_eq!(r.result, GateResult::ReviewRequired);
+    let mixed = with_policy(
+        PolicyChange::Mixed {
+            policy_paths: paths(&[".periscope/repo.yaml"]),
+            other_files: 1,
+        },
+        None,
+    );
+    assert_eq!(
+        crate::GateReport::without_gate(&mixed, id, &c, "x").result,
+        GateResult::Fail
+    );
+    let plain = with_policy(PolicyChange::None, Some("unparseable"));
+    let r = crate::GateReport::without_gate(&plain, id, &c, "no usable policy");
+    assert_eq!(r.result, GateResult::Error);
+    assert!(!r.authorises(&plain));
 }
