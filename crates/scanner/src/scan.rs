@@ -20,12 +20,16 @@ pub enum ScanError {
     NoMergeBase { head: String, base: String },
     #[error("unknown engine {0:?}")]
     UnknownEngine(String),
+    #[error("baseline: {0}")]
+    Baseline(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
+    /// What to compare findings against to tell new from existing.
+    pub baseline: crate::BaselineChoice,
     pub repository: PathBuf,
     /// The revision to analyse (a ref name or commit).
     pub head: String,
@@ -53,6 +57,7 @@ impl ScanOptions {
     pub fn new(repository: impl Into<PathBuf>) -> Self {
         Self {
             repository: repository.into(),
+            baseline: crate::BaselineChoice::default(),
             head: "HEAD".into(),
             base: None,
             engines: None,
@@ -101,6 +106,8 @@ pub struct ScanReport {
     pub snapshot: MetricSnapshot,
     pub duplication: Option<periscope_duplication::Report>,
     pub coverage: Option<crate::CoverageSection>,
+    /// New / existing / resolved against the baseline, when there is one.
+    pub lifecycle: Option<crate::LifecycleSection>,
 }
 
 /// Runs a scan.
@@ -198,8 +205,21 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
     let root = ctx.root.clone();
     periscope_fingerprint::Fingerprinter::new(|p| std::fs::read_to_string(root.join(p)).ok())
         .fingerprint_all(&mut findings);
-    let computed =
+    let mut computed =
         crate::metrics::compute(&ctx.root, &ctx.files, opts, &findings, changed.as_ref());
+
+    let lifecycle = crate::baseline::resolve(
+        opts,
+        &repo,
+        &selected,
+        &head,
+        scope.as_ref().map(|s| &s.merge_base),
+        &findings,
+    )?;
+    if let Some(l) = &lifecycle {
+        crate::baseline::add_metrics(&mut computed.metrics, &findings, &l.section);
+        computed.reasons.extend(l.reasons.iter().cloned());
+    }
 
     record.status = AnalysisStatus::Completed;
     record.completeness = match outcome.completeness.clone() {
@@ -246,6 +266,7 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
         snapshot,
         duplication: computed.duplication,
         coverage: computed.coverage,
+        lifecycle: lifecycle.map(|l| l.section),
     })
 }
 

@@ -2,10 +2,12 @@
 //! revision from Git, run the engines, and produce a report whose
 //! completeness is explicit.
 
+mod baseline;
 mod metrics;
 mod render;
 mod scan;
 
+pub use baseline::{BaselineChoice, BaselineSource, LifecycleSection};
 pub use metrics::CoverageSection;
 pub use render::{render_json, render_sarif, render_terminal};
 pub use scan::{exit_code, scan, EngineSummary, ScanError, ScanOptions, ScanReport, Scope};

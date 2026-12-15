@@ -8,9 +8,13 @@
 //! distinguishable (P1§8).
 
 mod compute;
+pub mod lifecycle;
 pub mod matcher;
 
 pub use compute::Fingerprinter;
+pub use lifecycle::{
+    classify, Classified, ClassifyOptions, LifecycleCounts, LifecycleReport, Origin, Touch,
+};
 pub use matcher::{
     match_findings, Confidence, MatchError, MatchKind, MatchOptions, MatchResult, Matched,
     Uncertainty,

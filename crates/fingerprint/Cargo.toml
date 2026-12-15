@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 core-model = { path = "../core-model" }
 periscope-structure = { path = "../structure" }
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 thiserror = "2"
 

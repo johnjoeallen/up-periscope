@@ -45,6 +45,9 @@ pub enum IncompleteReason {
     FilesNotAnalysed(String),
     /// A supplied coverage report was unreadable or did not match the revision.
     CoverageInvalid(String),
+    /// The baseline findings are missing results, so new / existing /
+    /// resolved cannot be classified reliably.
+    BaselineIncomplete(String),
     RevisionMismatch,
 }
 

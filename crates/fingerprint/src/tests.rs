@@ -2,7 +2,12 @@ use std::collections::BTreeMap;
 
 use core_model::{Category, Finding, FindingId, FingerprintBasis, Location, Severity};
 
-use crate::{match_findings, Confidence, Fingerprinter, MatchKind, MatchOptions, Uncertainty};
+use std::collections::BTreeSet;
+
+use crate::{
+    classify, match_findings, ClassifyOptions, Confidence, Fingerprinter, MatchKind, MatchOptions,
+    Origin, Touch, Uncertainty,
+};
 
 type Files = BTreeMap<&'static str, String>;
 
@@ -341,4 +346,225 @@ fn findings_without_fingerprints_are_rejected() {
 fn empty_inputs() {
     let r = run(vec![], vec![], &MatchOptions::default());
     assert!(r.matched.is_empty() && r.new.is_empty() && r.gone.is_empty());
+}
+
+// ---- lifecycle / new-code classification -----------------------------------
+
+fn origins(r: &crate::LifecycleReport) -> Vec<Origin> {
+    r.classes.iter().map(|c| c.origin).collect()
+}
+
+fn lines(entries: &[(&str, &[u32])]) -> BTreeMap<String, Vec<u32>> {
+    entries
+        .iter()
+        .map(|(p, l)| ((*p).to_owned(), l.to_vec()))
+        .collect()
+}
+
+fn set(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|p| (*p).to_owned()).collect()
+}
+
+#[test]
+fn untouched_finding_is_existing_and_a_new_one_is_introduced() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("a.py", &format!("{PY}\ndef extra(z):\n    exec(z)\n"))]);
+    let prev = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let cur = prints(
+        &b,
+        vec![finding("S307", "a.py", 4), finding("S102", "a.py", 8)],
+    );
+    let cl = lines(&[("a.py", &[7, 8])]);
+    let cf = set(&["a.py"]);
+    let r = classify(
+        &prev,
+        &cur,
+        &ClassifyOptions {
+            changed_lines: Some(&cl),
+            changed_files: Some(&cf),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(origins(&r), [Origin::Existing, Origin::Introduced]);
+    assert_eq!(
+        r.classes[0].touch,
+        Touch::File,
+        "file changed, but not these lines"
+    );
+    assert_eq!(r.classes[1].touch, Touch::Lines);
+    assert_eq!(
+        (r.counts.existing, r.counts.introduced, r.counts.resolved),
+        (1, 1, 0)
+    );
+    assert!(r.classes[1].is_new_code() && !r.classes[0].is_new_code());
+}
+
+#[test]
+fn fixed_finding_is_resolved() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("a.py", &PY.replace("eval(data)", "ast.literal_eval(data)"))]);
+    let prev = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let r = classify(&prev, &[], &ClassifyOptions::default()).unwrap();
+    assert_eq!(r.resolved, [0]);
+    assert_eq!(r.counts.resolved, 1);
+    let _ = b;
+}
+
+#[test]
+fn rename_refactor_and_reformat_do_not_create_new_findings() {
+    // The exit criterion: classification is right across a rename, a moved
+    // method and a reformat, all in one change.
+    let before = files(&[("old/svc.py", PY)]);
+    let after_src = PY
+        .replace("class Svc", "class Service")
+        .replace("eval(data)", "eval( data )");
+    let after = files(&[(
+        "pkg/service.py",
+        &format!("# moved\nimport os\n\n\n{after_src}"),
+    )]);
+    let prev = prints(&before, vec![finding("S307", "old/svc.py", 4)]);
+    let cur = prints(&after, vec![finding("S307", "pkg/service.py", 8)]);
+    let mut renames = BTreeMap::new();
+    renames.insert("old/svc.py".to_owned(), "pkg/service.py".to_owned());
+    let cl = lines(&[("pkg/service.py", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])]);
+    let cf = set(&["pkg/service.py"]);
+    let r = classify(
+        &prev,
+        &cur,
+        &ClassifyOptions {
+            renames,
+            changed_lines: Some(&cl),
+            changed_files: Some(&cf),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.counts.introduced, 0, "{:?}", r.classes);
+    assert_eq!(r.counts.resolved, 0);
+    assert_eq!(
+        r.classes[0].matched,
+        Some(Confidence::Confirmed(MatchKind::Moved))
+    );
+    assert_ne!(r.classes[0].origin, Origin::Introduced);
+}
+
+#[test]
+fn existing_finding_on_a_changed_line_is_affected_not_legacy() {
+    let a = files(&[("a.py", PY)]);
+    let prev = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let cur = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let cl = lines(&[("a.py", &[4])]);
+    let cf = set(&["a.py"]);
+    let r = classify(
+        &prev,
+        &cur,
+        &ClassifyOptions {
+            changed_lines: Some(&cl),
+            changed_files: Some(&cf),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(origins(&r), [Origin::Affected]);
+}
+
+#[test]
+fn unchanged_file_and_missing_diff_are_distinguished() {
+    let a = files(&[("a.py", PY)]);
+    let prev = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let cur = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let cf = set(&["other.py"]);
+    let none = classify(
+        &prev,
+        &cur,
+        &ClassifyOptions {
+            changed_files: Some(&cf),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(none.classes[0].touch, Touch::None);
+    let unknown = classify(&prev, &cur, &ClassifyOptions::default()).unwrap();
+    assert_eq!(
+        unknown.classes[0].touch,
+        Touch::Unknown,
+        "no diff is not 'unchanged'"
+    );
+    assert_eq!(unknown.classes[0].origin, Origin::Existing);
+}
+
+#[test]
+fn higher_severity_than_the_baseline_is_worsened() {
+    let a = files(&[("a.py", PY)]);
+    let prev = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let mut worse = finding("S307", "a.py", 4);
+    worse.severity = Severity::Critical;
+    let cur = prints(&a, vec![worse]);
+    let r = classify(&prev, &cur, &ClassifyOptions::default()).unwrap();
+    assert_eq!(origins(&r), [Origin::Worsened]);
+    assert_eq!(r.classes[0].previous_severity, Some(Severity::Medium));
+    assert!(r.classes[0].is_new_code());
+
+    // Lower severity is not "worsened".
+    let mut better = finding("S307", "a.py", 4);
+    better.severity = Severity::Low;
+    let cur = prints(&a, vec![better]);
+    assert_eq!(
+        origins(&classify(&prev, &cur, &ClassifyOptions::default()).unwrap()),
+        [Origin::Existing]
+    );
+}
+
+#[test]
+fn uncertain_matches_are_counted_and_visible() {
+    let a = files(&[("a.py", PY)]);
+    let b = files(&[("a.py", &PY.replace("eval(data)", "eval(data, {})"))]);
+    let prev = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let cur = prints(&b, vec![finding("S307", "a.py", 4)]);
+    let r = classify(&prev, &cur, &ClassifyOptions::default()).unwrap();
+    assert_eq!(r.counts.uncertain_matches, 1);
+    assert_eq!(
+        r.classes[0].matched,
+        Some(Confidence::Uncertain(Uncertainty::EditedCode))
+    );
+}
+
+#[test]
+fn a_finding_that_was_resolved_before_and_returns_is_reopened() {
+    let a = files(&[("a.py", PY)]);
+    let history = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let cur = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let r = classify(
+        &[],
+        &cur,
+        &ClassifyOptions {
+            previously_resolved: &history,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(origins(&r), [Origin::Reopened]);
+    assert_eq!((r.counts.reopened, r.counts.introduced), (1, 0));
+    assert!(r.classes[0].is_new_code());
+
+    // An edited lookalike is only an uncertain match, so it stays introduced.
+    let b = files(&[("a.py", &PY.replace("eval(data)", "eval(data, {})"))]);
+    let cur = prints(&b, vec![finding("S307", "a.py", 4)]);
+    let r = classify(
+        &[],
+        &cur,
+        &ClassifyOptions {
+            previously_resolved: &history,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(origins(&r), [Origin::Introduced]);
+}
+
+#[test]
+fn classification_requires_fingerprints() {
+    let f = vec![finding("S", "a.py", 1)];
+    assert!(classify(&f, &f, &ClassifyOptions::default()).is_err());
 }

@@ -51,3 +51,46 @@ carry a suppression or approval forward as if the identity were established.
   with is arbitrary, though the counts are right.
 - A finding in a file that could not be read gets `no_location` identity from
   its title, which is weak.
+
+## Lifecycle and new code
+
+`classify` compares the findings of a **baseline** with the current ones and
+labels every current finding:
+
+| Origin | Meaning |
+|---|---|
+| `introduced` | not in the baseline |
+| `reopened` | not in the baseline, but *confirmed*-matches a finding resolved earlier |
+| `worsened` | in the baseline with a lower severity |
+| `affected` | in the baseline, and a changed line is within the finding's range |
+| `existing` | in the baseline, and not touched by a changed line |
+
+Baseline findings with no counterpart are **resolved**. Every classified
+finding also says how it was matched (`confirmed` or `uncertain`) and its
+`touch`: `lines`, `file` (the file changed, but not those lines), `none`, or
+`unknown` (no diff available).
+
+A finding outside the changed lines is **not** treated as harmless: a change
+elsewhere can alter callers, contracts or configuration, which is why `touch`
+is reported instead of being used to hide findings. Gates decide what to do
+with `existing` findings in changed files.
+
+### Baselines in `periscope scan`
+
+| Flag | Baseline |
+|---|---|
+| (with `--base`) | the merge base, scanned with the same engines |
+| `--baseline-ref REV` | any branch, tag or commit, scanned with the same engines |
+| `--baseline-report FILE` | the findings of a saved JSON report |
+| `--no-baseline` | none |
+
+If the baseline's findings are incomplete (an engine failed or timed out on
+it), or the report cannot be read, or its fingerprints are missing or of a
+different version, `scan` does not guess: an unreadable report is an
+execution error, and an incomplete baseline makes the analysis incomplete with
+the new / existing metrics **unavailable**. Calling everything "new" because
+the baseline was missing results would be wrong in the other direction too.
+
+Not yet implemented: previous successful analysis, previous release, a
+configured date, suppressions and accepted / false-positive states. Those need
+stored history (Phase 6) or the suppression model, which is the next slice.

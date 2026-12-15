@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use core_model::Finding;
+use serde::Serialize;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MatchError {
@@ -9,7 +10,8 @@ pub enum MatchError {
 }
 
 /// Evidence-based matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MatchKind {
     /// Same flagged code, in the same file and scope.
     Exact,
@@ -21,7 +23,8 @@ pub enum MatchKind {
 }
 
 /// Best-guess matches. Callers must not treat these as established identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Uncertainty {
     /// The flagged code was edited; matched on rule, file and scope.
     EditedCode,
@@ -29,7 +32,8 @@ pub enum Uncertainty {
     Ambiguous,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Confidence {
     Confirmed(MatchKind),
     Uncertain(Uncertainty),
