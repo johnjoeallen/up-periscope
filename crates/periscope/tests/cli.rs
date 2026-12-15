@@ -160,3 +160,67 @@ fn json_and_sarif_outputs_to_file() {
     assert_eq!(v["analysis"]["completeness"]["state"], "complete");
     fs::remove_file(out).unwrap();
 }
+
+#[test]
+fn baseline_flags_are_validated() {
+    let d = repo(&[("a.txt", "x\n")]);
+    let p = d.path().to_str().unwrap();
+
+    // Contradictory flags are a usage error.
+    let o = periscope(
+        &[
+            "scan",
+            "--repository",
+            p,
+            "--baseline-ref",
+            "main",
+            "--no-baseline",
+        ],
+        None,
+    );
+    assert_eq!(code(&o), 2);
+
+    // A baseline report that cannot be read is an execution error, never an
+    // empty baseline.
+    let o = periscope(
+        &[
+            "scan",
+            "--repository",
+            p,
+            "--baseline-report",
+            "/no/such/report.json",
+        ],
+        None,
+    );
+    assert_eq!(code(&o), 4, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("baseline"));
+
+    let o = periscope(&["scan", "--repository", p, "--baseline-ref", "nope"], None);
+    assert_eq!(code(&o), 4);
+}
+
+#[test]
+fn baseline_ref_reports_the_baseline_in_json() {
+    let d = repo(&[("a.txt", "x\n")]);
+    let p = d.path().to_str().unwrap();
+    let o = periscope(
+        &[
+            "scan",
+            "--repository",
+            p,
+            "--engines",
+            "shellcheck",
+            "--baseline-ref",
+            "main",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["lifecycle"]["source"], "revision");
+    assert_eq!(j["lifecycle"]["baseline_complete"], true);
+    assert_eq!(j["lifecycle"]["classification"]["counts"]["introduced"], 0);
+    assert_eq!(j["snapshot"]["metrics"]["findings.new"]["value"], 0.0);
+}

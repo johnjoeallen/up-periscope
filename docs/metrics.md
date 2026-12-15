@@ -31,6 +31,12 @@ An incomplete snapshot's numbers may be missing contributions.
 | `coverage.line` / `.branch` / `.function` | see Coverage; unavailable without a report |
 | `coverage.new_code` | coverage of changed executable lines; only for scans with `--base` |
 | `findings.total`, `.critical`, `.high`, `.medium`, `.low`, `.info` | engine findings by normalised severity |
+| `findings.new` (and `.new.critical` … `.new.info`) | findings introduced or reopened relative to the baseline |
+| `findings.worsened`, `.affected`, `.existing`, `.resolved` | see `docs/fingerprints.md`; `worsened` is not counted in `findings.new` |
+
+The `findings.new*`, `.worsened`, `.affected`, `.existing` and `.resolved`
+metrics exist only when a baseline was requested or implied. If the baseline
+was unusable they are *unavailable*; without a baseline they are absent.
 
 Structural metrics cover only languages with a parser; files in other
 languages count in `source.files` but not in `source.files.analysed`. If no

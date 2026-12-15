@@ -47,3 +47,42 @@ for f in r["findings"]:
     assert not p.startswith("/"), p
 print("engines verified:", {k: v["findings"] for k, v in by.items()})
 PY
+
+# New-code classification against a real merge base: on a branch, move the
+# Python file (a rename plus a reformat), fix the shell finding and add one
+# new shell finding. The moved findings must not look new.
+git checkout -q -b feature
+mkdir pkg
+git mv bad.py pkg/bad.py
+printf 'import os\ndef f():\n    y = undefined_name   # moved\n' > pkg/bad.py
+printf '#!/bin/bash\nrm -rf "${1:?}"/*\n' > run.sh
+printf '#!/bin/bash\necho $2\n' > new.sh
+git add -A
+git commit -q -m feature
+
+periscope scan --repository . --head feature --base main --format json --output pr.json || {
+  rc=$?
+  echo "PR scan exited $rc" >&2
+  exit 1
+}
+
+python3 - pr.json <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["analysis"]["completeness"]["state"] == "complete", r["analysis"]["completeness"]
+l = r["lifecycle"]
+assert l["source"] == "merge_base" and l["baseline_complete"], l
+c = l["classification"]["counts"]
+cls = l["classification"]["classes"]
+for f, k in zip(r["findings"], cls):
+    p = f["location"]["path"]
+    if p == "pkg/bad.py":
+        assert k["origin"] != "introduced", (f["rule_id"], k)
+    if p == "new.sh":
+        assert k["origin"] == "introduced", (f["rule_id"], k)
+assert c["introduced"] >= 1, c
+assert c["resolved"] >= 1, c
+m = r["snapshot"]["metrics"]
+assert m["findings.new"]["value"] == c["introduced"] + c["reopened"], m["findings.new"]
+print("lifecycle verified:", c)
+PY

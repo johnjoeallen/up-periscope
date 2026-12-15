@@ -66,6 +66,16 @@ struct ScanArgs {
     /// (generated or third-party code; comma-separated).
     #[arg(long, value_delimiter = ',')]
     exclude: Vec<String>,
+    /// Compare findings against this revision (branch, tag or commit) to tell
+    /// new from existing. With --base, the merge base is used by default.
+    #[arg(long, conflicts_with_all = ["baseline_report", "no_baseline"])]
+    baseline_ref: Option<String>,
+    /// Compare findings against a JSON report saved from an earlier scan.
+    #[arg(long, conflicts_with = "no_baseline")]
+    baseline_report: Option<PathBuf>,
+    /// Do not classify findings against a baseline.
+    #[arg(long)]
+    no_baseline: bool,
     /// Per-engine timeout in seconds.
     #[arg(long, default_value_t = 300)]
     timeout: u64,
@@ -108,6 +118,12 @@ fn run_scan(args: &ScanArgs) -> u8 {
     opts.engines.clone_from(&args.engines);
     opts.required.clone_from(&args.require);
     opts.timeout = Duration::from_secs(args.timeout);
+    opts.baseline = match (&args.baseline_ref, &args.baseline_report, args.no_baseline) {
+        (Some(r), _, _) => scanner::BaselineChoice::Ref(r.clone()),
+        (_, Some(p), _) => scanner::BaselineChoice::Report(p.clone()),
+        (_, _, true) => scanner::BaselineChoice::Disabled,
+        _ => scanner::BaselineChoice::Auto,
+    };
     opts.coverage.clone_from(&args.coverage);
     opts.exclude.clone_from(&args.exclude);
 

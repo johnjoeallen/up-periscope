@@ -510,3 +510,224 @@ fn scan_findings_carry_fingerprints_that_survive_line_shifts() {
     let j: serde_json::Value = serde_json::from_str(&render_json(&first).unwrap()).unwrap();
     assert_eq!(j["findings"][0]["fingerprint"]["id"], fp1.id);
 }
+
+// ---- baseline / lifecycle --------------------------------------------------
+
+use crate::BaselineChoice;
+use core_model::IncompleteReason;
+use periscope_fingerprint::Origin;
+
+/// Flags every `eval(` in a `.py` file, at its current line, so findings
+/// follow the code. Fails if a file named BOOM exists.
+fn grepper() -> EngineDef {
+    sh(
+        "grepper",
+        r#"[ -f BOOM ] && exit 7
+printf '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"grepper"}},"results":['
+find . -name '*.py' | sort | xargs -r awk '/eval\(/ { printf "%s{\"ruleId\":\"E1\",\"level\":\"error\",\"message\":{\"text\":\"eval used\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"%s\"},\"region\":{\"startLine\":%d}}}]}", (c++?",":""), substr(FILENAME,3), FNR }'
+printf ']}]}'"#,
+    )
+}
+
+const TWO_EVALS: &str = "def f(a):\n    x = 1\n    eval(a)\n\ndef g(b):\n    y = 2\n    eval(b)\n";
+
+fn feature(d: &TempDir) {
+    git(d.path(), &["checkout", "-q", "-b", "feature"]);
+}
+
+fn pr(d: &TempDir) -> ScanOptions {
+    let mut o = opts(d);
+    o.head = "feature".into();
+    o.base = Some("main".into());
+    o
+}
+
+fn count(r: &crate::ScanReport, name: &str) -> Measurement<f64> {
+    r.snapshot.get(name)
+}
+
+#[test]
+fn pull_request_findings_are_new_existing_or_resolved_against_the_merge_base() {
+    let d = repo();
+    commit(d.path(), "a.py", TWO_EVALS);
+    feature(&d);
+    // Shift a.py down, fix g's eval, and add a new eval elsewhere.
+    commit(
+        d.path(),
+        "a.py",
+        &format!("# header\n\n{}", TWO_EVALS.replace("eval(b)", "int(b)")),
+    );
+    commit(d.path(), "b.py", "def h(c):\n    return eval(c)\n");
+
+    let r = scan(&pr(&d), vec![grepper()]).unwrap();
+    assert!(r.snapshot.complete, "{:?}", r.analysis.completeness);
+    let l = r.lifecycle.as_ref().expect("a PR scan has a baseline");
+    assert_eq!(l.source, crate::BaselineSource::MergeBase);
+    let c = l.classification.as_ref().unwrap();
+    assert_eq!(
+        (c.counts.introduced, c.counts.existing, c.counts.resolved),
+        (1, 1, 1)
+    );
+    // The surviving finding moved lines but is the same finding.
+    let by_file = |p: &str| {
+        r.findings
+            .iter()
+            .position(|f| f.location.as_ref().unwrap().path == p)
+            .unwrap()
+    };
+    assert_eq!(c.classes[by_file("b.py")].origin, Origin::Introduced);
+    assert_eq!(c.classes[by_file("a.py")].origin, Origin::Existing);
+    assert_eq!(l.resolved.len(), 1);
+
+    assert_eq!(count(&r, "findings.new"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "findings.new.high"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "findings.existing"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "findings.resolved"), Measurement::Value(1.0));
+    assert_eq!(count(&r, "findings.total"), Measurement::Value(2.0));
+
+    let t = render_terminal(&r);
+    assert!(t.contains("baseline"), "{t}");
+    assert!(t.contains("introduced b.py:2"), "{t}");
+    assert!(t.contains("existing a.py:5"), "{t}");
+    assert!(t.contains("resolved a.py:"), "{t}");
+}
+
+#[test]
+fn renamed_and_reformatted_code_is_not_reported_as_new() {
+    let d = repo();
+    commit(d.path(), "a.py", TWO_EVALS);
+    feature(&d);
+    fs::create_dir_all(d.path().join("pkg")).unwrap();
+    git(d.path(), &["mv", "a.py", "pkg/a.py"]);
+    fs::write(
+        d.path().join("pkg/a.py"),
+        TWO_EVALS
+            .replace("eval(a)", "eval( a )")
+            .replace("eval(b)", "eval( b )"),
+    )
+    .unwrap();
+    git(d.path(), &["add", "-A"]);
+    git(d.path(), &["commit", "-q", "-m", "mv"]);
+
+    let r = scan(&pr(&d), vec![grepper()]).unwrap();
+    let c = r.lifecycle.unwrap().classification.unwrap();
+    assert_eq!(c.counts.introduced, 0, "{:?}", c.classes);
+    assert_eq!(c.counts.resolved, 0);
+    assert_eq!(c.counts.existing + c.counts.affected, 2);
+}
+
+#[test]
+fn an_incomplete_baseline_never_yields_a_classification() {
+    let d = repo();
+    commit(d.path(), "a.py", TWO_EVALS);
+    commit(d.path(), "BOOM", "x");
+    feature(&d);
+    git(d.path(), &["rm", "-q", "BOOM"]);
+    git(d.path(), &["commit", "-q", "-m", "fix"]);
+
+    let r = scan(&pr(&d), vec![grepper()]).unwrap();
+    let l = r.lifecycle.as_ref().unwrap();
+    assert!(!l.baseline_complete);
+    assert!(l.classification.is_none(), "must not call everything new");
+    assert_eq!(exit_code(&r), exit::INCOMPLETE);
+    assert!(
+        matches!(&r.analysis.completeness, Completeness::Incomplete(v)
+        if v.iter().any(|x| matches!(x, IncompleteReason::BaselineIncomplete(_))))
+    );
+    assert_eq!(count(&r, "findings.new"), Measurement::Unavailable);
+    assert_eq!(count(&r, "findings.resolved"), Measurement::Unavailable);
+    // The current findings themselves are still reported.
+    assert_eq!(count(&r, "findings.total"), Measurement::Value(2.0));
+    assert!(render_terminal(&r).contains("baseline incomplete"));
+}
+
+#[test]
+fn baseline_can_be_any_revision_or_a_saved_report() {
+    let d = repo();
+    commit(d.path(), "a.py", TWO_EVALS);
+    feature(&d);
+    commit(d.path(), "b.py", "def h(c):\n    return eval(c)\n");
+
+    // An explicit revision, without --base.
+    let mut o = opts(&d);
+    o.head = "feature".into();
+    o.baseline = BaselineChoice::Ref("main".into());
+    let by_ref = scan(&o, vec![grepper()]).unwrap();
+    let l = by_ref.lifecycle.as_ref().unwrap();
+    assert_eq!(l.source, crate::BaselineSource::Revision);
+    assert_eq!(l.classification.as_ref().unwrap().counts.introduced, 1);
+
+    // A report saved from a scan of main.
+    git(d.path(), &["checkout", "-q", "main"]);
+    let mut main_opts = opts(&d);
+    main_opts.head = "main".into();
+    let saved = scan(&main_opts, vec![grepper()]).unwrap();
+    let scratch = TempDir::new().unwrap();
+    let path = scratch.path().join("main.json");
+    fs::write(&path, render_json(&saved).unwrap()).unwrap();
+
+    o.baseline = BaselineChoice::Report(path);
+    let by_report = scan(&o, vec![grepper()]).unwrap();
+    let l = by_report.lifecycle.as_ref().unwrap();
+    assert_eq!(l.source, crate::BaselineSource::Report);
+    let c = l.classification.as_ref().unwrap();
+    assert_eq!((c.counts.introduced, c.counts.existing), (1, 2));
+    assert_eq!(l.baseline_commit, saved.analysis.source_commit);
+}
+
+#[test]
+fn no_baseline_unless_asked_for_or_implied() {
+    let d = repo();
+    let plain = scan(&opts(&d), vec![emitting("fake")]).unwrap();
+    assert!(plain.lifecycle.is_none(), "no --base, no baseline");
+    assert_eq!(count(&plain, "findings.new"), Measurement::Unavailable);
+    assert!(!render_terminal(&plain).contains("baseline"));
+
+    feature(&d);
+    commit(d.path(), "a.py", "x = 1\n");
+    let mut o = pr(&d);
+    o.baseline = BaselineChoice::Disabled;
+    assert!(scan(&o, vec![emitting("fake")])
+        .unwrap()
+        .lifecycle
+        .is_none());
+}
+
+#[test]
+fn an_unusable_baseline_report_is_an_error_not_an_empty_baseline() {
+    let d = repo();
+    let scratch = TempDir::new().unwrap();
+    let mut o = opts(&d);
+
+    o.baseline = BaselineChoice::Report(scratch.path().join("absent.json"));
+    assert!(matches!(
+        scan(&o, vec![emitting("fake")]),
+        Err(ScanError::Baseline(_))
+    ));
+
+    let garbage = scratch.path().join("garbage.json");
+    fs::write(&garbage, "{not json").unwrap();
+    o.baseline = BaselineChoice::Report(garbage);
+    assert!(matches!(
+        scan(&o, vec![emitting("fake")]),
+        Err(ScanError::Baseline(_))
+    ));
+
+    // A report whose findings carry no fingerprints cannot be matched.
+    let old = scratch.path().join("old.json");
+    let mut j: serde_json::Value = serde_json::from_str(
+        &render_json(&scan(&opts(&d), vec![emitting("fake")]).unwrap()).unwrap(),
+    )
+    .unwrap();
+    j["findings"][0]["fingerprint"] = serde_json::Value::Null;
+    fs::write(&old, j.to_string()).unwrap();
+    o.baseline = BaselineChoice::Report(old);
+    let e = scan(&o, vec![emitting("fake")]).unwrap_err();
+    assert!(e.to_string().contains("no fingerprint"), "{e}");
+
+    o.baseline = BaselineChoice::Ref("no-such-branch".into());
+    assert!(matches!(
+        scan(&o, vec![emitting("fake")]),
+        Err(ScanError::Git(_))
+    ));
+}

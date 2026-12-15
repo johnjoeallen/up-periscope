@@ -115,8 +115,18 @@ pub fn render_terminal(report: &ScanReport) -> String {
         );
     }
 
-    let mut findings: Vec<_> = report.findings.iter().collect();
-    findings.sort_by(|x, y| {
+    let classes = report
+        .lifecycle
+        .as_ref()
+        .and_then(|l| l.classification.as_ref())
+        .map(|c| &c.classes);
+    let mut findings: Vec<_> = report
+        .findings
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f, classes.map(|c| &c[i])))
+        .collect();
+    findings.sort_by(|(x, _), (y, _)| {
         y.severity
             .cmp(&x.severity)
             .then_with(|| x.location.cmp_path(&y.location))
@@ -129,24 +139,80 @@ pub fn render_terminal(report: &ScanReport) -> String {
         Severity::Low,
         Severity::Info,
     ] {
-        let n = findings.iter().filter(|f| f.severity == sev).count();
+        let n = findings.iter().filter(|(f, _)| f.severity == sev).count();
         if n > 0 {
             let _ = writeln!(o, "  {sev:?}: {n}");
         }
     }
-    for f in findings {
+    for (f, class) in findings {
         let at = f.location.as_ref().map_or_else(
             || "-".to_owned(),
             |l| format!("{}:{}", l.path, l.start_line),
         );
+        let tag = class.map_or_else(String::new, |c| {
+            let o = format!("{:?}", c.origin).to_lowercase();
+            if matches!(
+                c.matched,
+                Some(periscope_fingerprint::Confidence::Uncertain(_))
+            ) {
+                format!("{o}? ")
+            } else {
+                format!("{o} ")
+            }
+        });
         let _ = writeln!(
             o,
-            "  {:<8} {at}  {} [{}/{}]",
+            "  {:<8} {tag}{at}  {} [{}/{}]",
             format!("{:?}", f.severity),
             f.title,
             f.engine,
             f.rule_id
         );
+    }
+    if let Some(l) = &report.lifecycle {
+        let _ = writeln!(
+            o,
+            "\nbaseline  {} ({})",
+            l.baseline_commit,
+            format!("{:?}", l.source).to_lowercase()
+        );
+        match &l.classification {
+            Some(c) => {
+                let n = &c.counts;
+                let _ = writeln!(
+                    o,
+                    "  new {}  reopened {}  worsened {}  affected {}  existing {}  resolved {}",
+                    n.introduced, n.reopened, n.worsened, n.affected, n.existing, n.resolved
+                );
+                if n.uncertain_matches > 0 {
+                    let _ = writeln!(
+                        o,
+                        "  {} match(es) with the baseline are best guesses (marked ?)",
+                        n.uncertain_matches
+                    );
+                }
+            }
+            None => {
+                let _ = writeln!(
+                    o,
+                    "  baseline incomplete: new / existing cannot be told apart"
+                );
+            }
+        }
+        for f in &l.resolved {
+            let at = f.location.as_ref().map_or_else(
+                || "-".to_owned(),
+                |l| format!("{}:{}", l.path, l.start_line),
+            );
+            let _ = writeln!(
+                o,
+                "  resolved {at}  {} [{}/{}]",
+                f.title, f.engine, f.rule_id
+            );
+        }
+        for note in &l.notes {
+            let _ = writeln!(o, "  note: {note}");
+        }
     }
 
     let _ = match &a.completeness {
