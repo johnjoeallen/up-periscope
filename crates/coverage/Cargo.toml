@@ -1,0 +1,17 @@
+[package]
+name = "periscope-coverage"
+description = "Coverage report ingestion (LCOV, Cobertura, JaCoCo, Go), merging and validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+core-model = { path = "../core-model" }
+quick-xml = "0.37"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[lints]
+workspace = true
