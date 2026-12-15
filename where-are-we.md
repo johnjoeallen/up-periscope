@@ -97,11 +97,10 @@ More detail: [what each mode reports](docs/usage.md), [metric definitions](docs/
 
 ## Known limits
 
-- The Git history contains a fabricated Slack token, a test fixture in
+- The Git history still contains a fabricated Slack token, a test fixture in
   `scripts/verify-engines.sh` from the engine-verification commits until the fix
-  after them. It is gone from the current tree, but pushing the full history to
-  GitHub is blocked by its push protection until the secret is allowed there or
-  history is rewritten.
+  after them. It is gone from the current tree. GitHub's push protection flagged
+  it and the secret has been allowed there; it is not a real credential.
 - Linux only in practice; the install script is x86_64 only.
 - A `--base` scan runs the analysers twice (target and head).
 - Only the committed files at the scanned commit are checked for secrets, not
