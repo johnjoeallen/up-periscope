@@ -7,5 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+periscope-engines = { path = "../engines" }
+scanner = { path = "../scanner" }
+
+[dev-dependencies]
+tempfile = "3"
+serde_json = "1"
+
 [lints]
 workspace = true

@@ -8,8 +8,10 @@
 //! - Paths are validated: no absolute paths, `..`, or NUL bytes.
 //! - Every command runs with a scrubbed config and no prompts or pagers.
 
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use core_model::{CommitSha, TreeHash};
 
@@ -36,6 +38,16 @@ pub enum MergeOutcome {
     Clean(TreeHash),
     /// The merge has conflicts; no authoritative merge tree exists.
     Conflicted,
+}
+
+/// What [`Repo::export`] wrote and what it deliberately left out.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExportReport {
+    /// Repository-relative paths of the regular files written.
+    pub files: Vec<String>,
+    /// Entries not exported, with the reason (symlink, submodule, too large,
+    /// unsafe path).
+    pub skipped: Vec<(String, &'static str)>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +214,90 @@ impl Repo {
             .filter(|s| !s.is_empty())
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect())
+    }
+
+    /// Writes the files of `commit` into the empty directory `dest`, straight
+    /// from Git's object store, so the result is exactly that revision and
+    /// not the work tree. Only regular files are written: symlinks and
+    /// submodules are skipped (they could point outside `dest`), as are files
+    /// over `max_file_bytes` and paths that fail validation (P1§33).
+    ///
+    /// # Errors
+    /// Fails if the commit is missing or `dest` cannot be written.
+    pub fn export(
+        &self,
+        commit: &CommitSha,
+        dest: &Path,
+        max_file_bytes: u64,
+    ) -> Result<ExportReport, GitError> {
+        let listing = self.git(&["ls-tree", "-r", "-z", "--full-tree", "-l", commit.as_str()])?;
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(["cat-file", "--batch"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+
+        let mut report = ExportReport::default();
+        for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let entry = String::from_utf8_lossy(entry);
+            // "<mode> <type> <object> <size>\t<path>", size is "-" for submodules.
+            let Some((meta, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(_kind), Some(object), Some(size)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let skip = |report: &mut ExportReport, why| report.skipped.push((path.to_owned(), why));
+            match mode {
+                "120000" => skip(&mut report, "symlink"),
+                "160000" => skip(&mut report, "submodule"),
+                _ if validate_path(path).is_err() => skip(&mut report, "unsafe path"),
+                _ if size.parse::<u64>().map_or(true, |n| n > max_file_bytes) => {
+                    skip(&mut report, "too large");
+                }
+                _ => {
+                    writeln!(stdin, "{object}")?;
+                    stdin.flush()?;
+                    let mut header = String::new();
+                    stdout.read_line(&mut header)?;
+                    let n: usize = header
+                        .split_whitespace()
+                        .nth(2)
+                        .and_then(|n| n.parse().ok())
+                        .ok_or_else(|| GitError::Failed {
+                            args: "cat-file --batch".into(),
+                            stderr: format!("unexpected header {header:?}"),
+                        })?;
+                    let mut data = vec![0u8; n + 1]; // payload plus trailing newline
+                    stdout.read_exact(&mut data)?;
+                    data.truncate(n);
+                    let target = dest.join(path);
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&target, &data)?;
+                    #[cfg(unix)]
+                    if mode == "100755" {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+                    }
+                    report.files.push(path.to_owned());
+                }
+            }
+        }
+        drop(stdin);
+        let _ = child.wait();
+        Ok(report)
     }
 
     /// The unified diff between two commits.
