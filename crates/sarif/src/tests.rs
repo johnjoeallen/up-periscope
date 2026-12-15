@@ -164,6 +164,10 @@ fn export_then_import_preserves_key_fields() {
     assert_eq!(g.related_locations, f.related_locations);
     assert_eq!(g.cwe, f.cwe);
     assert_eq!(g.title, f.title);
+    assert_eq!(
+        g.description, f.description,
+        "description survives via fullDescription"
+    );
 }
 
 #[test]
