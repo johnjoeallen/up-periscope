@@ -9,6 +9,7 @@ mod analysis;
 mod engine;
 mod finding;
 mod ids;
+mod language;
 mod measurement;
 mod revision;
 
@@ -18,5 +19,6 @@ pub use analysis::{
 pub use engine::EngineStatus;
 pub use finding::{Category, Finding, FindingId, Location, LocationError, Severity};
 pub use ids::{AnalysisId, RepositoryId};
+pub use language::Language;
 pub use measurement::Measurement;
 pub use revision::{CommitSha, ObjectIdError, TreeHash};
