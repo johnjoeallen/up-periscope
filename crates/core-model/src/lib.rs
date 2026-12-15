@@ -1,0 +1,18 @@
+//! Identity and integrity types (P1§3–4).
+//!
+//! Everything here is pure data with validation; there is no I/O. The types
+//! make the trust invariants hard to violate: analyses are keyed by immutable
+//! revisions rather than branch names, and "unavailable" is a distinct value
+//! from zero.
+
+mod analysis;
+mod ids;
+mod measurement;
+mod revision;
+
+pub use analysis::{
+    AnalysisKind, AnalysisRecord, AnalysisStatus, Completeness, IncompleteReason, MergeRevisions,
+};
+pub use ids::{AnalysisId, RepositoryId};
+pub use measurement::Measurement;
+pub use revision::{CommitSha, ObjectIdError, TreeHash};

@@ -8,6 +8,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
 FROM builder AS check
+# The git crate's tests drive the git CLI.
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
 RUN rustup component add rustfmt clippy \
  && cargo fmt --all --check \
  && cargo clippy --workspace --all-targets --locked -- -D warnings \
