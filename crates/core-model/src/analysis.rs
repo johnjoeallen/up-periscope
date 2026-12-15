@@ -40,6 +40,11 @@ pub enum IncompleteReason {
     EngineUnavailable(String),
     EngineTimedOut(String),
     MissingRequiredReport(String),
+    /// Source files that could not be measured (unreadable, too large, too
+    /// deeply nested), so metrics derived from them are partial.
+    FilesNotAnalysed(String),
+    /// A supplied coverage report was unreadable or did not match the revision.
+    CoverageInvalid(String),
     RevisionMismatch,
 }
 

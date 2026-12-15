@@ -50,6 +50,16 @@ pub struct ExportReport {
     pub skipped: Vec<(String, &'static str)>,
 }
 
+/// Lines added or modified between two commits, in the later commit.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChangedLines {
+    /// Path -> changed line numbers (1-based, ascending).
+    pub lines: std::collections::BTreeMap<String, Vec<u32>>,
+    /// Files whose names Git quoted (unusual characters) and that were not
+    /// parsed. If non-zero, line-level results are incomplete.
+    pub unparsed_files: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Repo {
     dir: PathBuf,
@@ -300,6 +310,32 @@ impl Repo {
         Ok(report)
     }
 
+    /// The lines added or modified going from `base` to `head`.
+    ///
+    /// # Errors
+    /// Fails if either commit is missing.
+    pub fn changed_lines(
+        &self,
+        base: &CommitSha,
+        head: &CommitSha,
+    ) -> Result<ChangedLines, GitError> {
+        let raw = self.git(&[
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base.as_str(),
+            head.as_str(),
+            "--",
+        ])?;
+        Ok(parse_changed_lines(&String::from_utf8_lossy(&raw)))
+    }
+
     /// The unified diff between two commits.
     ///
     /// # Errors
@@ -315,6 +351,38 @@ impl Repo {
         ])?;
         Ok(String::from_utf8_lossy(&raw).into_owned())
     }
+}
+
+fn parse_changed_lines(diff: &str) -> ChangedLines {
+    let mut out = ChangedLines::default();
+    let mut file: Option<String> = None;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            file = None;
+            if rest == "/dev/null" {
+                continue; // deleted file: no added lines
+            }
+            if rest.starts_with('"') {
+                out.unparsed_files += 1;
+            } else if let Some(p) = rest.strip_prefix("b/") {
+                file = Some(p.to_owned());
+            }
+        } else if let (Some(f), Some(h)) = (&file, line.strip_prefix("@@ ")) {
+            // "-a,b +c,d @@": the new-side range is c..c+d (d defaults to 1).
+            let Some(new) = h.split_whitespace().find(|t| t.starts_with('+')) else {
+                continue;
+            };
+            let (start, count) = new[1..]
+                .split_once(',')
+                .map_or((new[1..].to_owned(), "1".to_owned()), |(a, b)| {
+                    (a.to_owned(), b.to_owned())
+                });
+            if let (Ok(s), Ok(c)) = (start.parse::<u32>(), count.parse::<u32>()) {
+                out.lines.entry(f.clone()).or_default().extend(s..s + c);
+            }
+        }
+    }
+    out
 }
 
 fn failed(args: &[&str], out: &Output) -> GitError {

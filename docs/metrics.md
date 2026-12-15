@@ -12,6 +12,33 @@ but flagged `has_syntax_errors`; its numbers are best-effort.
 
 Supported languages: Python, Rust, JavaScript, Go, Java.
 
+## The metric snapshot
+
+Every analysis produces one immutable **snapshot**: a map from metric name to
+a value or *unavailable*, plus `definitions_version` (currently 1) and whether
+the analysis was complete. Quality gates read the snapshot and nothing else.
+An incomplete snapshot's numbers may be missing contributions.
+
+| Metric | Meaning |
+|---|---|
+| `source.files` / `source.files.analysed` | files in the revision / files measured structurally |
+| `source.lines`, `.comment`, `.blank`, `.total` | line counts over analysed files (`source.lines` is code lines) |
+| `source.functions`, `source.classes` | counts over analysed files |
+| `complexity.cyclomatic.total` / `.max` | sum / largest per function |
+| `complexity.cognitive.total` / `.max` | sum / largest per function |
+| `complexity.nesting.max`, `function.size.max`, `function.params.max` | largest over all functions |
+| `duplication.density` / `.lines` / `.groups` | see Duplication |
+| `coverage.line` / `.branch` / `.function` | see Coverage; unavailable without a report |
+| `coverage.new_code` | coverage of changed executable lines; only for scans with `--base` |
+| `findings.total`, `.critical`, `.high`, `.medium`, `.low`, `.info` | engine findings by normalised severity |
+
+Structural metrics cover only languages with a parser; files in other
+languages count in `source.files` but not in `source.files.analysed`. If no
+file could be measured, structural metrics are unavailable, not zero. A file
+that cannot be measured (unreadable, too large, too deeply nested) makes the
+analysis incomplete. Files matching `--exclude` globs are left out of
+structural metrics and duplication (engines still scan them).
+
 ## Lines
 
 Every physical line is exactly one of **code**, **comment** or **blank**, so

@@ -1181,9 +1181,12 @@ name = "scanner"
 version = "0.0.0"
 dependencies = [
  "core-model",
+ "periscope-coverage",
+ "periscope-duplication",
  "periscope-engines",
  "periscope-git",
  "periscope-sarif",
+ "periscope-structure",
  "serde",
  "serde_json",
  "sha2",

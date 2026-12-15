@@ -27,7 +27,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Analyse a revision of a local Git repository.
-    Scan(ScanArgs),
+    Scan(Box<ScanArgs>),
     /// Serve the status page (placeholder until the server lands).
     Serve,
 }
@@ -59,6 +59,13 @@ struct ScanArgs {
     /// engine, so a missing tool makes the analysis incomplete.
     #[arg(long, value_delimiter = ',')]
     require: Option<Vec<String>>,
+    /// Coverage reports to ingest (LCOV, Cobertura, JaCoCo or Go; repeatable).
+    #[arg(long, value_delimiter = ',')]
+    coverage: Vec<PathBuf>,
+    /// Globs of files to leave out of structural metrics and duplication
+    /// (generated or third-party code; comma-separated).
+    #[arg(long, value_delimiter = ',')]
+    exclude: Vec<String>,
     /// Per-engine timeout in seconds.
     #[arg(long, default_value_t = 300)]
     timeout: u64,
@@ -101,6 +108,8 @@ fn run_scan(args: &ScanArgs) -> u8 {
     opts.engines.clone_from(&args.engines);
     opts.required.clone_from(&args.require);
     opts.timeout = Duration::from_secs(args.timeout);
+    opts.coverage.clone_from(&args.coverage);
+    opts.exclude.clone_from(&args.exclude);
 
     let report = match scanner::scan(&opts, engines) {
         Ok(r) => r,

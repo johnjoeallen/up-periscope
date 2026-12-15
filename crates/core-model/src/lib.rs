@@ -12,6 +12,7 @@ mod ids;
 mod language;
 mod measurement;
 mod revision;
+mod snapshot;
 
 pub use analysis::{
     AnalysisKind, AnalysisRecord, AnalysisStatus, Completeness, IncompleteReason, MergeRevisions,
@@ -22,3 +23,4 @@ pub use ids::{AnalysisId, RepositoryId};
 pub use language::Language;
 pub use measurement::Measurement;
 pub use revision::{CommitSha, ObjectIdError, TreeHash};
+pub use snapshot::{MetricSnapshot, METRIC_DEFINITIONS_VERSION};

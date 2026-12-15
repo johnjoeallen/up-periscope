@@ -274,3 +274,212 @@ fn config_hash_changes_with_the_configuration() {
         scan(&o, vec![emitting("e")]).unwrap().analysis.config_hash
     );
 }
+
+// ---- metric snapshot -------------------------------------------------------
+
+use core_model::Measurement;
+
+const PY_BLOCK: &str = "\
+def total(items, rate):
+    result = 0
+    for item in items:
+        if item.active and item.price > 0:
+            result = result + item.price * rate
+        else:
+            result = result - 1
+    return result
+";
+
+fn metric(r: &crate::ScanReport, name: &str) -> Measurement<f64> {
+    r.snapshot.get(name)
+}
+
+fn quiet() -> Vec<EngineDef> {
+    vec![sh("quiet", "echo '{\"version\":\"2.1.0\",\"runs\":[]}'")]
+}
+
+fn small_dup(o: &mut ScanOptions) {
+    o.duplication.min_tokens = 20;
+    o.duplication.min_lines = 3;
+}
+
+#[test]
+fn snapshot_carries_structure_and_finding_metrics() {
+    let d = repo();
+    commit(d.path(), "a.py", PY_BLOCK);
+    let r = scan(&opts(&d), vec![emitting("fake")]).unwrap();
+    assert_eq!(r.snapshot.analysis_id, r.analysis.id);
+    assert_eq!(r.snapshot.commit, r.analysis.source_commit);
+    assert!(r.snapshot.complete);
+    assert_eq!(metric(&r, "source.files"), Measurement::Value(2.0));
+    assert_eq!(metric(&r, "source.files.analysed"), Measurement::Value(1.0));
+    assert_eq!(metric(&r, "source.lines"), Measurement::Value(8.0));
+    assert_eq!(metric(&r, "source.functions"), Measurement::Value(1.0));
+    assert_eq!(
+        metric(&r, "complexity.cyclomatic.max"),
+        Measurement::Value(4.0),
+        "1 + for + if + and"
+    );
+    assert_eq!(metric(&r, "findings.total"), Measurement::Value(1.0));
+    assert_eq!(metric(&r, "findings.high"), Measurement::Value(1.0));
+    assert_eq!(metric(&r, "findings.critical"), Measurement::Value(0.0));
+}
+
+#[test]
+fn nothing_measurable_is_unavailable_not_zero() {
+    let d = repo(); // only a.txt: no supported language
+    let r = scan(&opts(&d), quiet()).unwrap();
+    assert_eq!(metric(&r, "source.lines"), Measurement::Unavailable);
+    assert_eq!(
+        metric(&r, "complexity.cyclomatic.total"),
+        Measurement::Unavailable
+    );
+    assert_eq!(metric(&r, "duplication.density"), Measurement::Unavailable);
+    assert_eq!(
+        metric(&r, "coverage.line"),
+        Measurement::Unavailable,
+        "no report given"
+    );
+    assert_eq!(
+        metric(&r, "findings.total"),
+        Measurement::Value(0.0),
+        "a complete scan really found none"
+    );
+    assert_eq!(metric(&r, "bogus.metric"), Measurement::Unavailable);
+}
+
+#[test]
+fn duplication_is_measured_across_files() {
+    let d = repo();
+    commit(d.path(), "a.py", PY_BLOCK);
+    commit(d.path(), "b.py", PY_BLOCK);
+    let mut o = opts(&d);
+    small_dup(&mut o);
+    let r = scan(&o, quiet()).unwrap();
+    assert_eq!(metric(&r, "duplication.groups"), Measurement::Value(1.0));
+    assert_eq!(metric(&r, "duplication.density"), Measurement::Value(100.0));
+    assert_eq!(r.duplication.as_ref().unwrap().groups[0].blocks.len(), 2);
+
+    // Excluding a file removes it from structure and duplication.
+    o.exclude = vec!["b.py".into()];
+    let r = scan(&o, quiet()).unwrap();
+    assert_eq!(metric(&r, "duplication.groups"), Measurement::Value(0.0));
+    assert_eq!(metric(&r, "source.files.analysed"), Measurement::Value(1.0));
+}
+
+#[test]
+fn unmeasurable_files_make_the_analysis_incomplete() {
+    let d = repo();
+    commit(d.path(), "ok.py", PY_BLOCK);
+    let deep = format!("x = {}1{}\n", "(".repeat(5000), ")".repeat(5000));
+    commit(d.path(), "deep.py", &deep);
+    let r = scan(&opts(&d), quiet()).unwrap();
+    assert!(!r.snapshot.complete);
+    assert_eq!(exit_code(&r), exit::INCOMPLETE);
+    assert!(
+        matches!(&r.analysis.completeness, Completeness::Incomplete(v)
+        if v.iter().any(|x| matches!(x, core_model::IncompleteReason::FilesNotAnalysed(_))))
+    );
+}
+
+const LCOV: &str =
+    "SF:a.py\nDA:1,1\nDA:2,1\nDA:3,0\nDA:4,0\nDA:5,0\nDA:6,0\nDA:7,0\nDA:8,1\nend_of_record\n";
+
+#[test]
+fn coverage_report_feeds_the_snapshot() {
+    let d = repo();
+    commit(d.path(), "a.py", PY_BLOCK);
+    let report = d.path().join("../lcov.info");
+    fs::write(&report, LCOV).unwrap();
+    let mut o = opts(&d);
+    o.coverage = vec![report.clone()];
+    let r = scan(&o, quiet()).unwrap();
+    fs::remove_file(&report).unwrap();
+    assert!(r.snapshot.complete, "{:?}", r.analysis.completeness);
+    assert_eq!(metric(&r, "coverage.line"), Measurement::Value(37.5));
+    assert_eq!(
+        metric(&r, "coverage.branch"),
+        Measurement::Unavailable,
+        "no branch data is not 0%"
+    );
+    assert_eq!(
+        metric(&r, "coverage.new_code"),
+        Measurement::Unavailable,
+        "not a pull-request scan"
+    );
+    assert!(r.coverage.as_ref().unwrap().issues.is_empty());
+}
+
+#[test]
+fn bad_missing_or_mismatched_coverage_is_incomplete_not_success() {
+    let d = repo();
+    commit(d.path(), "a.py", PY_BLOCK);
+    let scratch = TempDir::new().unwrap();
+    let garbage = scratch.path().join("garbage.info");
+    fs::write(&garbage, "not a coverage report").unwrap();
+    let stale = scratch.path().join("stale.info");
+    fs::write(&stale, "SF:a.py\nDA:500,1\nend_of_record\n").unwrap();
+    let ghost = scratch.path().join("ghost.info");
+    fs::write(&ghost, "SF:nope.py\nDA:1,1\nend_of_record\n").unwrap();
+
+    for (report, expect) in [
+        (garbage, "unreadable"),
+        (scratch.path().join("absent.info"), "unreadable"),
+        (stale, "does not match"),
+        (ghost, "does not match"),
+    ] {
+        let mut o = opts(&d);
+        o.coverage = vec![report];
+        let r = scan(&o, quiet()).unwrap();
+        assert_eq!(exit_code(&r), exit::INCOMPLETE, "{expect}");
+        let text = format!("{:?}", r.analysis.completeness);
+        assert!(text.contains(expect), "{text}");
+        assert!(!r.snapshot.complete);
+    }
+}
+
+#[test]
+fn new_code_coverage_uses_the_pull_request_diff() {
+    let d = repo();
+    commit(d.path(), "a.py", PY_BLOCK);
+    git(d.path(), &["checkout", "-q", "-b", "feature"]);
+    // Append lines 9-10 only: they are the "new code".
+    fs::write(d.path().join("a.py"), format!("{PY_BLOCK}x = 1\ny = 2\n")).unwrap();
+    git(d.path(), &["commit", "-q", "-am", "more"]);
+
+    let scratch = TempDir::new().unwrap();
+    let lcov = scratch.path().join("c.info");
+    fs::write(
+        &lcov,
+        "SF:a.py\nDA:1,1\nDA:2,1\nDA:9,1\nDA:10,0\nend_of_record\n",
+    )
+    .unwrap();
+    let mut o = opts(&d);
+    o.base = Some("main".into());
+    o.coverage = vec![lcov];
+    let r = scan(&o, quiet()).unwrap();
+    assert_eq!(
+        metric(&r, "coverage.new_code"),
+        Measurement::Value(50.0),
+        "one of the two new lines is covered"
+    );
+    assert!(metric(&r, "coverage.line").value().is_some());
+}
+
+#[test]
+fn snapshot_is_rendered_and_serialised() {
+    let d = repo();
+    commit(d.path(), "a.py", PY_BLOCK);
+    let r = scan(&opts(&d), quiet()).unwrap();
+    let t = render_terminal(&r);
+    assert!(t.contains("metrics"));
+    assert!(t.contains("source.lines"));
+    assert!(t.contains("coverage.line") && t.contains("unavailable"));
+    let j: serde_json::Value = serde_json::from_str(&render_json(&r).unwrap()).unwrap();
+    assert_eq!(j["snapshot"]["definitions_version"], 1);
+    assert_eq!(
+        j["snapshot"]["metrics"]["coverage.line"]["state"],
+        "unavailable"
+    );
+    assert_eq!(j["snapshot"]["metrics"]["source.lines"]["state"], "value");
+}

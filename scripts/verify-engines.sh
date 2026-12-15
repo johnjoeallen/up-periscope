@@ -16,10 +16,11 @@ git config user.email ci@example.com
 printf 'import os\ndef f():\n    y = undefined_name\n' > bad.py
 printf '#!/bin/bash\nrm -rf $1/*\n' > run.sh
 printf 'key = "AKIAZ7Q3M5N2X8K4P6R1"\nslack = "xoxb-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx"\n' > conf.txt
+printf 'SF:bad.py\nDA:1,1\nDA:3,0\nend_of_record\n' > /tmp/verify-cov.info
 git add .
 git commit -q -m fixture
 
-periscope scan --repository . --format json --output report.json || {
+periscope scan --repository . --coverage /tmp/verify-cov.info --format json --output report.json || {
   rc=$?
   cat report.json 2>/dev/null || true
   echo "scan exited $rc" >&2
@@ -36,6 +37,11 @@ for name in ("gitleaks", "ruff", "shellcheck"):
     assert e["status"]["state"] == "performed", (name, e["status"])
     assert e["findings"] > 0, f"{name} found nothing in a fixture with known problems"
     assert not e["issues"], (name, e["issues"])
+snap = r["snapshot"]["metrics"]
+assert snap["source.lines"]["value"] == 3, snap["source.lines"]
+assert snap["coverage.line"]["value"] == 50.0, snap["coverage.line"]
+assert snap["coverage.branch"]["state"] == "unavailable"
+assert r["snapshot"]["complete"] is True
 for f in r["findings"]:
     p = f["location"]["path"]
     assert not p.startswith("/"), p
