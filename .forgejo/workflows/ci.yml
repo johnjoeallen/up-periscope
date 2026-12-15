@@ -22,3 +22,15 @@ jobs:
 
       - name: fmt, clippy, test
         run: docker build --target check .
+
+  engines:
+    # Runs the real gitleaks, ruff and shellcheck against a fixture repository.
+    runs-on: docker-cli
+    steps:
+      - name: Prepare job tools
+        run: apk add --no-cache nodejs
+
+      - uses: actions/checkout@v4
+
+      - name: verify engine wrappers
+        run: docker build --target engines .

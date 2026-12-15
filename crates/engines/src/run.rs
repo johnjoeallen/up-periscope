@@ -151,7 +151,7 @@ fn run_inner(def: &EngineDef, ctx: &RunContext) -> EngineRun {
         },
     };
 
-    match parse(def, &raw) {
+    match parse(def, &raw, ctx) {
         Ok(report) => {
             run.findings = report.findings;
             run.issues = report
@@ -165,10 +165,14 @@ fn run_inner(def: &EngineDef, ctx: &RunContext) -> EngineRun {
     run
 }
 
-fn parse(def: &EngineDef, raw: &[u8]) -> Result<ImportReport, String> {
+fn parse(def: &EngineDef, raw: &[u8], ctx: &RunContext) -> Result<ImportReport, String> {
     match def.parser {
         Parser::Sarif => {
-            periscope_sarif::import(raw, ImportOptions::default()).map_err(|e| e.to_string())
+            let opts = ImportOptions {
+                root: Some(path_str(&ctx.root)),
+                ..ImportOptions::default()
+            };
+            periscope_sarif::import(raw, opts).map_err(|e| e.to_string())
         }
         Parser::ShellcheckJson => crate::builtin::parse_shellcheck(raw),
     }

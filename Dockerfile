@@ -23,7 +23,25 @@ RUN ci-check.sh
 FROM builder AS build
 RUN cargo build --release --locked -p periscope
 
-FROM debian:bookworm-slim
+# Real-tool verification of the engine wrappers (needs network):
+#   docker build --target engines .
+FROM debian:trixie-slim AS engines
+ARG GITLEAKS_VERSION=8.24.2
+ARG GITLEAKS_SHA256=fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e
+ARG RUFF_VERSION=0.17.7
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git shellcheck python3 python3-pip curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir --break-system-packages "ruff==${RUFF_VERSION}" \
+ && curl -fsSL -o /tmp/gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+ && echo "${GITLEAKS_SHA256}  /tmp/gl.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/gl.tgz -C /usr/local/bin gitleaks \
+ && rm /tmp/gl.tgz
+COPY --from=build /src/target/release/periscope /usr/local/bin/periscope
+COPY scripts/verify-engines.sh /usr/local/bin/verify-engines.sh
+RUN verify-engines.sh
+
+FROM debian:trixie-slim
 # Ignition's build passes these in; the binary shows them on its status page.
 ARG VERSION=dev
 ARG GIT_SHA=unknown

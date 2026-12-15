@@ -43,7 +43,10 @@ fn imports_findings_with_normalised_severity_and_metadata() {
     assert_eq!(f.severity, Severity::Critical, "security-severity 9.8");
     assert_eq!(f.category, Category::SecurityVulnerability);
     assert_eq!(f.cwe, [89]);
-    assert_eq!(f.title, "SQL injection");
+    assert_eq!(
+        f.title, "tainted query",
+        "instance message, not the rule template"
+    );
     assert_eq!(f.symbol.as_deref(), Some("db.query"));
     assert_eq!(f.remediation.as_deref(), Some("Use parameters"));
     assert!(f.engine_severity.as_deref().unwrap().contains("9.8"));
@@ -169,4 +172,29 @@ fn export_groups_runs_by_engine() {
     other.engine = "bandit".into();
     let v = export(&[finding(), other, finding()]);
     assert_eq!(v["runs"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn absolute_uris_under_the_checkout_become_relative() {
+    let mut d = doc();
+    d["runs"][0]["results"] = json!([
+        { "ruleId": "a", "message": { "text": "m" }, "locations": [{ "physicalLocation": {
+            "artifactLocation": { "uri": "file:///work/src/pkg/a.py" }, "region": { "startLine": 2 } } }] },
+        { "ruleId": "b", "message": { "text": "m" }, "locations": [{ "physicalLocation": {
+            "artifactLocation": { "uri": "file:///etc/passwd" } } }] },
+        { "ruleId": "c", "message": { "text": "m" }, "locations": [{ "physicalLocation": {
+            "artifactLocation": { "uri": "file:///work/srcevil/x.py" } } }] }
+    ]);
+    let opts = ImportOptions {
+        root: Some("/work/src".into()),
+        ..ImportOptions::default()
+    };
+    let r = import(&serde_json::to_vec(&d).unwrap(), opts).unwrap();
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(r.findings[0].location.as_ref().unwrap().path, "pkg/a.py");
+    assert_eq!(
+        r.issues.len(),
+        2,
+        "outside the root, or merely sharing its prefix, is rejected"
+    );
 }
