@@ -290,3 +290,18 @@ fn builtin_engines_are_declared_sensibly() {
         }
     }
 }
+
+#[test]
+fn the_version_is_the_version_line_when_the_tool_prints_a_banner() {
+    let d = TempDir::new().unwrap();
+    let mut e = sh("fake", &emit(SARIF_ONE));
+    e.version_args = vec![
+        "-c".into(),
+        "printf 'ShellCheck - shell script analysis tool\\nversion: 0.10.0\\nlicense: GPL\\n'"
+            .into(),
+    ];
+    assert_eq!(
+        run_engine(&e, &ctx(&d, &[])).version.as_deref(),
+        Some("0.10.0")
+    );
+}
