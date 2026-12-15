@@ -3,12 +3,14 @@
 //! completeness is explicit.
 
 mod baseline;
+mod gate;
 mod metrics;
 mod render;
 mod scan;
 mod suppressions;
 
 pub use baseline::{BaselineChoice, BaselineSource, LifecycleSection};
+pub use gate::{GateSection, PolicySummary};
 pub use metrics::CoverageSection;
 pub use render::{render_json, render_sarif, render_terminal};
 pub use scan::{

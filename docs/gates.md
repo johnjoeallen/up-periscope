@@ -110,13 +110,15 @@ merge tree, and presenting one branch's evidence for another's merge yields
 - Missing coverage cannot be treated as passing coverage.
 - A moved target, or a different merge result, invalidates a pull request pass.
 
-Gates are normally produced from `quality.yaml` files with inheritance and
+Gates are normally produced from policy files (`.periscope/repo.yaml`) with inheritance and
 mandatory rules: see `policy.md`. A gate can also list `required_engines`, and
 the evaluator checks them against what the evidence says each engine did
 (performed, cached or skipped count; missing, failed, unavailable or timed
 out make the gate `INCOMPLETE`), independent of which engines the scan chose
 to treat as required.
 
-Still to come in Phase 5: taking the policy from the target branch so a pull
-request cannot weaken its own gate (including its suppressions file), and
-wiring verdicts into `scan` with exit codes 1 and 5.
+The subject also carries facts the evaluator must not take from the analysis:
+whether the pull request merges cleanly (a conflict is `FAIL`), what the change
+does to `.periscope/` (policy-only is `REVIEW_REQUIRED` with the rules skipped,
+mixed is `FAIL`), and whether the target branch's policy was usable. See
+`policy.md` for the rules and the reasons.

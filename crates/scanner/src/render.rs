@@ -87,6 +87,9 @@ pub fn render_terminal(report: &ScanReport) -> String {
         for i in &e.issues {
             let _ = writeln!(o, "    could not import: {i}");
         }
+        for w in &e.warnings {
+            let _ = writeln!(o, "    warning: {w}");
+        }
     }
 
     let _ = writeln!(
@@ -276,6 +279,10 @@ pub fn render_terminal(report: &ScanReport) -> String {
         }
     }
 
+    if let Some(g) = &report.gate {
+        render_gate(&mut o, g);
+    }
+
     let _ = match &a.completeness {
         Completeness::Complete => writeln!(o, "\nresult: COMPLETE"),
         Completeness::Unknown => writeln!(o, "\nresult: INCOMPLETE (completeness unknown)"),
@@ -291,6 +298,69 @@ pub fn render_terminal(report: &ScanReport) -> String {
         }
     };
     o
+}
+
+fn render_gate(o: &mut String, g: &crate::GateSection) {
+    use periscope_gate::{CheckOutcome, ExprExplanation, Outcome};
+    let r = &g.report;
+    let _ = writeln!(
+        o,
+        "\nquality gate  {}  (digest {:.12})  repository {}",
+        r.gate, r.gate_digest, g.policy.repository
+    );
+    for (name, sha) in &g.policy.sources {
+        let _ = writeln!(o, "  policy {name} (sha256 {sha:.12})");
+    }
+    let _ = writeln!(o, "  RESULT: {:?}", r.result);
+    for c in &r.checks {
+        if let CheckOutcome::Raises(why) = c.outcome {
+            let _ = writeln!(o, "  {why:?}: {}: {}", c.name, c.detail);
+        }
+    }
+    for rule in &r.rules {
+        let mark = match rule.outcome {
+            Outcome::Met => "met    ",
+            Outcome::NotMet => "NOT MET",
+            Outcome::Unknown => "unknown",
+        };
+        let _ = writeln!(
+            o,
+            "  {mark}  {} ({:?}) [{}]",
+            rule.id, rule.action, rule.origin
+        );
+        if rule.outcome != Outcome::Met {
+            if let ExprExplanation::Condition(c) = &rule.explanation {
+                let actual = c
+                    .actual
+                    .value()
+                    .map_or_else(|| "unavailable".to_owned(), ToString::to_string);
+                let _ = writeln!(
+                    o,
+                    "           {} {} {} (actual {actual})",
+                    c.metric,
+                    c.operator.symbol(),
+                    c.expected
+                );
+            }
+        }
+    }
+    for e in &g.policy.exceptions {
+        let _ = writeln!(
+            o,
+            "  exception in force: {} until {} approved by {}: {}",
+            e.rule, e.expires, e.approved_by, e.justification
+        );
+    }
+    for e in &g.policy.expired_exceptions {
+        let _ = writeln!(
+            o,
+            "  exception EXPIRED: {} (was until {}), enforced again",
+            e.rule, e.expired
+        );
+    }
+    for n in &g.policy.notes {
+        let _ = writeln!(o, "  note: {n}");
+    }
 }
 
 trait CmpPath {

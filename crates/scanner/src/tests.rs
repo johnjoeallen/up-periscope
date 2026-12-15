@@ -48,6 +48,7 @@ fn sh(id: &str, script: &str) -> EngineDef {
         program: "sh".into(),
         args: vec!["-c".into(), script.into()],
         version_args: vec![],
+        tested_version: None,
         output: OutputMode::Stdout,
         parser: Parser::Sarif,
         ok_exit_codes: vec![0],
@@ -996,4 +997,533 @@ fn every_metric_a_scan_produces_is_known_to_the_gate_and_vice_versa() {
         Vec::<&&str>::new(),
         "produced but not usable in a gate: add it to SNAPSHOT_METRICS"
     );
+}
+
+// ---- the quality gate in a pull-request scan ---------------------------------------
+
+use periscope_gate::GateResult;
+
+const POLICY: &str = "version: 1
+name: repo-policy
+quality-gate:
+  conditions:
+    - id: no-new-high
+      description: no new high findings
+      metric: findings.new.high
+      operator: equals
+      value: 0
+";
+
+const CLEAN: &str = "def f(a):\n    return a\n";
+const DIRTY: &str = "def g(b):\n    return eval(b)\n";
+
+fn commit_in(dir: &Path, file: &str, content: &str) {
+    if let Some(parent) = Path::new(file).parent() {
+        fs::create_dir_all(dir.join(parent)).unwrap();
+    }
+    commit(dir, file, content);
+}
+
+/// A repository whose `main` has clean code and, optionally, a policy.
+fn gated(policy: Option<&str>) -> TempDir {
+    let d = repo();
+    commit(d.path(), "a.py", CLEAN);
+    if let Some(p) = policy {
+        commit_in(d.path(), ".periscope/repo.yaml", p);
+    }
+    d
+}
+
+fn branch(d: &TempDir, name: &str) {
+    git(d.path(), &["checkout", "-q", "-b", name, "main"]);
+}
+
+fn pr_of(d: &TempDir, head: &str) -> ScanOptions {
+    let mut o = opts(d);
+    o.head = head.into();
+    o.base = Some("main".into());
+    o
+}
+
+fn run(d: &TempDir, head: &str) -> crate::ScanReport {
+    scan(&pr_of(d, head), vec![grepper()]).unwrap()
+}
+
+fn verdict(r: &crate::ScanReport) -> GateResult {
+    r.gate.as_ref().expect("a gate result").report.result
+}
+
+#[test]
+fn without_any_policy_there_is_no_gate() {
+    let d = gated(None);
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+    let r = run(&d, "f");
+    assert!(r.gate.is_none());
+    assert_eq!(
+        exit_code(&r),
+        exit::OK,
+        "judged only by completeness, as before"
+    );
+}
+
+#[test]
+fn a_clean_change_passes_the_target_branchs_policy() {
+    let d = gated(Some(POLICY));
+    branch(&d, "f");
+    commit(d.path(), "b.py", CLEAN);
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::Pass, "{}", render_terminal(&r));
+    assert_eq!(exit_code(&r), exit::OK);
+    let g = r.gate.as_ref().unwrap();
+    assert_eq!(g.policy.sources.len(), 1);
+    assert!(g.report.authorises(&g.report.subject));
+    let t = render_terminal(&r);
+    assert!(
+        t.contains("quality gate") && t.contains("RESULT: Pass"),
+        "{t}"
+    );
+    let j: serde_json::Value = serde_json::from_str(&render_json(&r).unwrap()).unwrap();
+    assert_eq!(j["gate"]["report"]["result"], "PASS");
+}
+
+#[test]
+fn a_new_violation_fails_with_exit_1_and_says_why() {
+    let d = gated(Some(POLICY));
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::Fail);
+    assert_eq!(exit_code(&r), exit::GATE_FAILED);
+    let t = render_terminal(&r);
+    assert!(t.contains("NOT MET") && t.contains("no-new-high"), "{t}");
+    assert!(t.contains("findings.new.high == 0 (actual 1)"), "{t}");
+    assert!(t.contains("repo-policy"), "the rule's origin is shown: {t}");
+}
+
+#[test]
+fn branch_a_fails_branch_b_passes_and_neither_affects_the_other() {
+    let d = gated(Some(POLICY));
+    branch(&d, "a");
+    commit(d.path(), "bad.py", DIRTY);
+    branch(&d, "b");
+    commit(d.path(), "good.py", CLEAN);
+
+    let a = run(&d, "a");
+    let b = run(&d, "b");
+    assert_eq!(
+        (verdict(&a), exit_code(&a)),
+        (GateResult::Fail, exit::GATE_FAILED)
+    );
+    assert_eq!((verdict(&b), exit_code(&b)), (GateResult::Pass, exit::OK));
+
+    // A stays failed however often it is judged, and after B's success.
+    assert_eq!(verdict(&run(&d, "a")), GateResult::Fail);
+
+    // B's pass authorises B only.
+    let (ga, gb) = (
+        &a.gate.as_ref().unwrap().report,
+        &b.gate.as_ref().unwrap().report,
+    );
+    assert!(gb.authorises(&gb.subject));
+    assert!(
+        !gb.authorises(&ga.subject),
+        "B's success cannot authorise A"
+    );
+    assert!(
+        !ga.authorises(&ga.subject),
+        "and A never authorises anything"
+    );
+    assert_ne!(ga.analysed_commit, gb.analysed_commit);
+
+    // A new commit on A needs its own analysis: fixing it passes, independently of B.
+    git(d.path(), &["checkout", "-q", "a"]);
+    commit(d.path(), "bad.py", CLEAN);
+    let a2 = run(&d, "a");
+    assert_eq!(verdict(&a2), GateResult::Pass);
+    let ga2 = &a2.gate.as_ref().unwrap().report;
+    assert!(
+        !ga2.authorises(&ga.subject),
+        "the old A verdict is for the old commit"
+    );
+    assert!(!gb.authorises(&ga2.subject));
+
+    // When the target moves, an old pass no longer applies.
+    git(d.path(), &["checkout", "-q", "main"]);
+    commit(d.path(), "later.py", CLEAN);
+    let b2 = run(&d, "b");
+    let gb2 = &b2.gate.as_ref().unwrap().report;
+    assert_eq!(gb2.result, GateResult::Pass);
+    assert!(
+        !gb.authorises(&gb2.subject),
+        "the target changed, so the old verdict is stale"
+    );
+}
+
+#[test]
+fn a_pull_request_cannot_loosen_the_policy_that_judges_it() {
+    let d = gated(Some(POLICY));
+    branch(&d, "f");
+    // The same change adds a violation and edits the policy to allow it.
+    commit(d.path(), "b.py", DIRTY);
+    commit_in(
+        d.path(),
+        ".periscope/repo.yaml",
+        &POLICY.replace("value: 0", "value: 100"),
+    );
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::Fail);
+    assert_eq!(exit_code(&r), exit::GATE_FAILED);
+    let t = render_terminal(&r);
+    assert!(t.contains("pull request of its own"), "{t}");
+    assert!(t.contains(".periscope/repo.yaml"), "{t}");
+}
+
+#[test]
+fn a_policy_only_change_is_not_gated_but_needs_review() {
+    let d = gated(Some(POLICY));
+    branch(&d, "f");
+    commit_in(
+        d.path(),
+        ".periscope/repo.yaml",
+        &POLICY.replace("value: 0", "value: 100"),
+    );
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::ReviewRequired);
+    assert_eq!(exit_code(&r), exit::REVIEW_REQUIRED);
+    assert!(
+        r.gate.as_ref().unwrap().report.rules.is_empty(),
+        "the quality gate does not apply"
+    );
+    assert!(render_terminal(&r).contains("manual approval"));
+}
+
+#[test]
+fn deleting_moving_or_disguising_the_policy_is_a_policy_change() {
+    // Deleting it: policy only.
+    let d = gated(Some(POLICY));
+    branch(&d, "del");
+    git(d.path(), &["rm", "-q", ".periscope/repo.yaml"]);
+    git(d.path(), &["commit", "-q", "-m", "rm"]);
+    assert_eq!(verdict(&run(&d, "del")), GateResult::ReviewRequired);
+
+    // Moving it out with other changes: rename detection must not hide the old path.
+    branch(&d, "mv");
+    fs::create_dir_all(d.path().join("docs")).unwrap();
+    git(
+        d.path(),
+        &["mv", ".periscope/repo.yaml", "docs/old-policy.yaml"],
+    );
+    git(d.path(), &["commit", "-q", "-m", "mv"]);
+    let r = run(&d, "mv");
+    assert_eq!(verdict(&r), GateResult::Fail, "{}", render_terminal(&r));
+    assert!(render_terminal(&r).contains(".periscope/repo.yaml"));
+
+    // A differently-cased directory is the same directory.
+    branch(&d, "case");
+    commit_in(
+        d.path(),
+        ".PERISCOPE/repo.yaml",
+        &POLICY.replace("value: 0", "value: 100"),
+    );
+    assert_eq!(verdict(&run(&d, "case")), GateResult::ReviewRequired);
+    commit(d.path(), "b.py", DIRTY);
+    assert_eq!(verdict(&run(&d, "case")), GateResult::Fail);
+}
+
+#[test]
+fn adopting_a_policy_needs_review_even_though_there_is_none_yet() {
+    let d = gated(None);
+    branch(&d, "adopt");
+    commit_in(d.path(), ".periscope/repo.yaml", POLICY);
+    let r = run(&d, "adopt");
+    assert_eq!(verdict(&r), GateResult::ReviewRequired);
+    assert_eq!(exit_code(&r), exit::REVIEW_REQUIRED);
+
+    commit(d.path(), "b.py", DIRTY);
+    assert_eq!(
+        verdict(&run(&d, "adopt")),
+        GateResult::Fail,
+        "not together with code"
+    );
+}
+
+fn org_file(text: &str) -> (TempDir, std::path::PathBuf) {
+    let d = TempDir::new().unwrap();
+    let p = d.path().join("org.yaml");
+    fs::write(&p, text).unwrap();
+    (d, p)
+}
+
+const ORG: &str = "version: 1
+name: acme-org
+quality-gate:
+  conditions:
+    - id: org-no-new-high
+      mandatory: true
+      description: org rule
+      metric: findings.new.high
+      operator: equals
+      value: 0
+";
+
+#[test]
+fn an_organisation_policy_applies_without_any_repository_policy() {
+    let d = gated(None);
+    let (_keep, org) = org_file(ORG);
+    branch(&d, "ok");
+    commit(d.path(), "b.py", CLEAN);
+    branch(&d, "bad");
+    commit(d.path(), "b.py", DIRTY);
+    let with = |head: &str| {
+        let mut o = pr_of(&d, head);
+        o.policy_base = Some(org.clone());
+        scan(&o, vec![grepper()]).unwrap()
+    };
+    assert_eq!(verdict(&with("ok")), GateResult::Pass);
+    let bad = with("bad");
+    assert_eq!(verdict(&bad), GateResult::Fail);
+    assert!(render_terminal(&bad).contains("acme-org (mandatory)"));
+}
+
+#[test]
+fn a_broken_target_policy_never_passes_on_its_own() {
+    let d = gated(Some("version: 1\nquality-gate: [\n"));
+    let (_keep, org) = org_file(ORG);
+    branch(&d, "ok");
+    commit(d.path(), "b.py", CLEAN);
+
+    // No organisation policy to fall back on: an error, not a pass.
+    let r = run(&d, "ok");
+    assert_eq!(verdict(&r), GateResult::Error);
+    assert_eq!(exit_code(&r), exit::EXECUTION_ERROR);
+
+    // With one, the organisation judges, and a human must still decide.
+    let mut o = pr_of(&d, "ok");
+    o.policy_base = Some(org.clone());
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(verdict(&r), GateResult::ReviewRequired);
+    assert_eq!(exit_code(&r), exit::REVIEW_REQUIRED);
+    assert!(render_terminal(&r).contains("could not be used"));
+    // A real violation still fails.
+    branch(&d, "bad");
+    commit(d.path(), "b.py", DIRTY);
+    let mut o = pr_of(&d, "bad");
+    o.policy_base = Some(org);
+    assert_eq!(
+        verdict(&scan(&o, vec![grepper()]).unwrap()),
+        GateResult::Fail
+    );
+
+    // The pull request that fixes the file is policy-only, so it is not stuck.
+    git(d.path(), &["checkout", "-q", "main"]);
+    branch(&d, "fix");
+    commit_in(d.path(), ".periscope/repo.yaml", POLICY);
+    assert_eq!(verdict(&run(&d, "fix")), GateResult::ReviewRequired);
+}
+
+#[test]
+fn a_target_policy_that_conflicts_with_the_organisation_is_not_trusted() {
+    // The repository's policy overrides a mandatory organisation rule.
+    let loose = POLICY
+        .replace("no-new-high", "org-no-new-high")
+        .replace("value: 0", "value: 50");
+    let d = gated(Some(&loose));
+    let (_keep, org) = org_file(ORG);
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+    let mut o = pr_of(&d, "f");
+    o.policy_base = Some(org);
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(
+        verdict(&r),
+        GateResult::Fail,
+        "the organisation's rule applies: {}",
+        render_terminal(&r)
+    );
+    let t = render_terminal(&r);
+    assert!(
+        t.contains("mandatory") && t.contains("could not be used"),
+        "{t}"
+    );
+}
+
+#[test]
+fn suppressions_under_a_gate_come_from_the_target_branch_only() {
+    // Learn the fingerprint of the finding on a throwaway branch.
+    let d = gated(Some(POLICY));
+    branch(&d, "probe");
+    commit(d.path(), "b.py", DIRTY);
+    let probe = scan(&opts(&d), vec![grepper()]).unwrap();
+    let fp = probe
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "E1")
+        .unwrap()
+        .fingerprint
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let file = serde_json::json!({ "suppressions": [{
+        "fingerprint": fp, "status": "accepted",
+        "justification": "reviewed and accepted by security", "author": "ann",
+        "created": "2026-01-01", "expires": "2099-01-01" }]})
+    .to_string();
+
+    // On a gated scan the flag is refused: a file from the working tree is the PR's.
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+    let mut o = pr_of(&d, "f");
+    o.suppressions = Some(d.path().join("anything.json"));
+    assert!(
+        matches!(scan(&o, vec![grepper()]), Err(ScanError::Suppressions(m)) if m.contains("target branch"))
+    );
+
+    // Not suppressed yet: fails.
+    assert_eq!(verdict(&run(&d, "f")), GateResult::Fail);
+
+    // A PR that adds the suppression itself, with the code, is rejected.
+    branch(&d, "self");
+    commit(d.path(), "b.py", DIRTY);
+    commit_in(d.path(), ".periscope/suppressions.json", &file);
+    assert_eq!(verdict(&run(&d, "self")), GateResult::Fail);
+
+    // Once the suppression is on main (reviewed as a policy-only change), it applies.
+    git(d.path(), &["checkout", "-q", "main"]);
+    commit_in(d.path(), ".periscope/suppressions.json", &file);
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::Pass, "{}", render_terminal(&r));
+    assert_eq!(
+        r.snapshot.get("findings.suppressed"),
+        Measurement::Value(1.0)
+    );
+}
+
+#[test]
+fn an_exception_for_this_repository_is_shown_and_expires() {
+    let org = format!(
+        "{ORG}exceptions:
+  - rule: org-no-new-high
+    scope: \"acme/legacy*\"
+    justification: migration, see PLAT-42
+    approved-by: head-of-engineering
+    expires: 2026-12-31
+"
+    );
+    let (_keep, org) = org_file(&org);
+    let d = gated(None);
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+    let mut o = pr_of(&d, "f");
+    o.policy_base = Some(org);
+    o.repository_name = Some("acme/legacy-billing".into());
+    o.today = "2026-06-01".parse().unwrap();
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(verdict(&r), GateResult::Pass, "{}", render_terminal(&r));
+    assert_eq!(r.gate.as_ref().unwrap().policy.exceptions.len(), 1);
+    assert!(render_terminal(&r).contains("exception in force"));
+
+    // Another repository, or a later date, is not excepted.
+    o.repository_name = Some("acme/payments".into());
+    assert_eq!(
+        verdict(&scan(&o, vec![grepper()]).unwrap()),
+        GateResult::Fail
+    );
+    o.repository_name = Some("acme/legacy-billing".into());
+    o.today = "2027-01-01".parse().unwrap();
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(verdict(&r), GateResult::Fail);
+    assert!(render_terminal(&r).contains("EXPIRED"));
+}
+
+#[test]
+fn a_pull_request_that_does_not_merge_cleanly_fails_the_gate() {
+    let d = gated(Some(POLICY));
+    commit(d.path(), "c.py", "x = 1\n");
+    branch(&d, "f");
+    commit(d.path(), "c.py", "x = 2\n");
+    git(d.path(), &["checkout", "-q", "main"]);
+    commit(d.path(), "c.py", "x = 3\n");
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::Fail);
+    assert!(render_terminal(&r).contains("does not merge cleanly"));
+}
+
+#[test]
+fn a_policy_naming_an_unknown_engine_is_a_configuration_error() {
+    let d = gated(Some(&format!("{POLICY}analysis:\n  required: [gitleek]\n")));
+    branch(&d, "f");
+    commit(d.path(), "b.py", CLEAN);
+    assert!(matches!(
+        scan(&pr_of(&d, "f"), vec![grepper()]),
+        Err(ScanError::UnknownEngine(e)) if e == "gitleek"
+    ));
+}
+
+#[test]
+fn a_required_engine_that_did_not_run_makes_the_gate_incomplete() {
+    let d = gated(Some(&format!("{POLICY}analysis:\n  required: [grepper]\n")));
+    branch(&d, "f");
+    commit(d.path(), "b.py", CLEAN);
+    // The scan is asked to run nothing the policy requires.
+    let mut o = pr_of(&d, "f");
+    o.engines = Some(vec!["other".into()]);
+    o.required = Some(vec![]);
+    let other = sh("other", "echo '{\"version\":\"2.1.0\",\"runs\":[]}'");
+    let r = scan(&o, vec![grepper(), other]).unwrap();
+    assert!(
+        r.analysis.completeness.is_complete(),
+        "the scan called itself complete"
+    );
+    assert_eq!(verdict(&r), GateResult::Incomplete);
+    assert_eq!(exit_code(&r), exit::INCOMPLETE);
+}
+
+#[test]
+fn the_policys_baseline_is_used_unless_a_flag_overrides_it() {
+    let policy = format!("{POLICY}baseline:\n  type: revision\n  ref: main\n");
+    let d = gated(Some(&policy));
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+    let r = run(&d, "f");
+    assert_eq!(
+        r.lifecycle.as_ref().unwrap().source,
+        crate::BaselineSource::Revision
+    );
+    let mut o = pr_of(&d, "f");
+    o.baseline = BaselineChoice::Disabled;
+    let r = scan(&o, vec![grepper()]).unwrap();
+    assert!(r.lifecycle.is_none(), "an explicit flag wins");
+    assert_eq!(
+        verdict(&r),
+        GateResult::Incomplete,
+        "and without a baseline new findings are unavailable"
+    );
+}
+
+#[test]
+fn an_unverified_tool_version_is_reported_without_changing_the_result() {
+    let d = repo();
+    commit(d.path(), "a.py", "x = 1\n");
+    let mut e = grepper();
+    e.version_args = vec!["-c".into(), "echo 9.9.9".into()];
+    e.tested_version = Some("1.0.0".into());
+    let r = scan(&opts(&d), vec![e]).unwrap();
+
+    assert_eq!(
+        exit_code(&r),
+        exit::OK,
+        "a warning does not make the scan incomplete"
+    );
+    assert!(r.analysis.completeness.is_complete());
+    assert_eq!(r.engines[0].version.as_deref(), Some("9.9.9"));
+    assert_eq!(r.engines[0].warnings.len(), 1);
+    let t = render_terminal(&r);
+    assert!(
+        t.contains("warning:") && t.contains("9.9.9") && t.contains("1.0.0"),
+        "{t}"
+    );
+    let j: serde_json::Value = serde_json::from_str(&render_json(&r).unwrap()).unwrap();
+    assert_eq!(j["engines"][0]["warnings"].as_array().unwrap().len(), 1);
 }
