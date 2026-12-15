@@ -112,7 +112,8 @@ and other suppressions:
 } ] }
 ```
 
-- `fingerprint` is the finding's `fingerprint.id` from a report.
+- `fingerprint` is the finding's id: the `fp:` value in the terminal report, or
+  `findings[].fingerprint.id` in the JSON report.
 - `status`: `accepted`, `false_positive`, `suppressed` or `under_review`.
   The first three take the finding out of the active counts. `under_review`
   records the decision in progress, and the finding still counts.
@@ -141,7 +142,50 @@ the decision; SARIF output carries them with a `suppressions` entry (kind
 - the SHA-256 of the suppressions file and the date expiry was judged on, so a
   change to the list is visible.
 
-What a suppression is *allowed* to do is policy, not scanning: whether a
-critical security finding may be suppressed, and who may add suppressions
-without review, are quality-gate rules (Phase 5). Until then a suppressions
-file is trusted input, and a pull request can edit it.
+### Writing one
+
+```
+periscope scan --head my-branch --format json --output report.json    # find the fingerprint
+periscope suppress --fingerprint 0123456789abcdef0123456789abcdef \
+    --status false-positive --justification "generated parser; reviewed in SEC-123" \
+    --expires 2026-06-30 --scope 'legacy/*' --report report.json
+```
+
+`suppress` appends one entry to `.periscope/suppressions.json` (or `--file`),
+filling in today's date and, unless `--author` is given, `git config user.name`.
+It writes nothing unless the whole result is valid: a bad field, a duplicate of
+a live entry with the same scope, a file that is not a suppressions file, or
+something policy forbids are all errors (exit code 2) and leave the file as it
+was. With `--report` it looks the finding up, so a fingerprint that matches
+nothing is caught and the category and severity limits below are checked.
+
+Commit the file. Under a quality gate it takes effect once it is on the
+**target** branch, and a pull request that changes `.periscope/` needs review.
+
+### What may be suppressed
+
+Policy limits it, in the `suppressions` section of `.periscope/repo.yaml` or the
+organisation policy:
+
+```yaml
+suppressions:
+  require-expiry: true          # every suppression must say when it ends
+  max-lifetime-days: 90         # and not more than this long after it was created
+  never-suppress:
+    categories: [secret, security_vulnerability]
+    severities: [critical]
+```
+
+The organisation's limits are floors. A repository may require a shorter
+lifetime or forbid more, never less; a repository policy that loosens them is
+not trusted (the organisation's limits apply and a person must review).
+
+A suppression policy forbids is **refused**, not an error: the finding keeps
+counting, and the report lists it as `REFUSED` with the reason. It is counted in
+`suppressions.refused`. Limits apply in scans that have a policy, which today
+means pull-request scans.
+
+What is *not* enforced yet: **who** may add a suppression. For the Git file that
+is the review of the pull request that changes `.periscope/` (require reviewers
+on that path in your Git provider). Approval inside Periscope is part of the
+server work (see `PLAN.md`).

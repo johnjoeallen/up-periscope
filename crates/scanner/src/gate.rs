@@ -45,6 +45,8 @@ pub(crate) struct Plan {
     pub reason: String,
     /// `.periscope/suppressions.json` at the target commit, if any.
     pub suppressions: Option<Vec<u8>>,
+    /// What policy allows to be suppressed.
+    pub limits: core_model::SuppressionLimits,
     pub baseline: Option<BaselineChoice>,
 }
 
@@ -134,6 +136,17 @@ pub(crate) fn plan(
         }
     }
 
+    // What may be suppressed comes from the same policies. A repository that
+    // loosens an organisation floor is as untrustworthy here as anywhere: the
+    // organisation's limits alone apply, and a person must look.
+    let limits = match periscope_policy::suppression_limits(org.as_ref(), target_policy.as_ref()) {
+        Ok(l) => l,
+        Err(e) => {
+            problem.get_or_insert_with(|| e.to_string());
+            periscope_policy::suppression_limits(org.as_ref(), None).unwrap_or_default()
+        }
+    };
+
     let active = resolved.is_some() || problem.is_some() || change != PolicyChange::None;
     let reason = if let Some(p) = &problem {
         format!("the target branch's policy is unusable and there is no organisation policy to fall back on: {p}")
@@ -197,6 +210,7 @@ pub(crate) fn plan(
         active,
         reason,
         suppressions,
+        limits,
         baseline,
     })
 }

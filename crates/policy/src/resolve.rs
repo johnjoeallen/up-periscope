@@ -1,4 +1,4 @@
-use core_model::{glob_matches, Date};
+use core_model::{glob_matches, Date, SuppressionLimits};
 use periscope_gate::{Action, Gate, Requirements, Rule};
 use serde::Serialize;
 
@@ -37,8 +37,66 @@ pub struct Resolved {
     pub exceptions: Vec<AppliedException>,
     /// Exceptions that have lapsed: the rule is enforced again.
     pub expired_exceptions: Vec<ExpiredException>,
+    /// What may be suppressed under the combined policies.
+    pub suppression_limits: SuppressionLimits,
     /// The policies that were combined, with the hash of each text.
     pub sources: Vec<(String, String)>,
+}
+
+/// What may be suppressed under an optional base (organisation) policy and an
+/// optional repository policy. The base sets floors: a repository may demand
+/// more (a shorter lifetime, more forbidden categories), never less.
+///
+/// Needs no rules, so a policy that only restricts suppressions is usable.
+///
+/// # Errors
+/// Fails if the repository policy loosens something the base requires.
+pub fn suppression_limits(
+    base: Option<&Policy>,
+    repo: Option<&Policy>,
+) -> Result<SuppressionLimits, PolicyError> {
+    let (b, r) = (base.map(|p| &p.suppressions), repo.map(|p| &p.suppressions));
+    let who = repo.map_or("repository policy", |p| p.name.as_str());
+    if b.and_then(|s| s.require_expiry) == Some(true)
+        && r.and_then(|s| s.require_expiry) == Some(false)
+    {
+        return Err(PolicyError::Inheritance(format!(
+            "{who}: suppressions.require-expiry is required by the base policy and cannot be turned off"
+        )));
+    }
+    let max = match (
+        b.and_then(|s| s.max_lifetime_days),
+        r.and_then(|s| s.max_lifetime_days),
+    ) {
+        (Some(bm), Some(rm)) if rm > bm => {
+            return Err(PolicyError::Inheritance(format!(
+                "{who}: suppressions.max-lifetime-days is {rm}, longer than the {bm} the base policy allows"
+            )));
+        }
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    };
+    let mut limits = SuppressionLimits {
+        require_expiry: [b, r]
+            .into_iter()
+            .flatten()
+            .any(|s| s.require_expiry == Some(true)),
+        max_lifetime_days: max,
+        ..SuppressionLimits::default()
+    };
+    for s in [b, r].into_iter().flatten() {
+        for c in &s.never_suppress_categories {
+            if !limits.forbidden_categories.contains(c) {
+                limits.forbidden_categories.push(*c);
+            }
+        }
+        for v in &s.never_suppress_severities {
+            if !limits.forbidden_severities.contains(v) {
+                limits.forbidden_severities.push(*v);
+            }
+        }
+    }
+    Ok(limits)
 }
 
 /// Combines an optional base (organisation) policy with an optional
@@ -67,6 +125,8 @@ pub fn resolve(
             )));
         }
     }
+
+    let suppression_limits = suppression_limits(base, repo)?;
 
     // Rules: the base's first, then the repository's.
     let mut rules: Vec<(Rule, bool)> = Vec::new();
@@ -215,6 +275,7 @@ pub fn resolve(
             .or_else(|| base.and_then(|p| p.baseline.clone())),
         exceptions: applied,
         expired_exceptions: expired,
+        suppression_limits,
         sources: base
             .into_iter()
             .chain(repo)

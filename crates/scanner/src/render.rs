@@ -180,12 +180,16 @@ pub fn render_terminal(report: &ScanReport) -> String {
         });
         let _ = writeln!(
             o,
-            "  {:<8} {}{tag}{at}  {} [{}/{}]",
+            "  {:<8} {}{tag}{at}  {} [{}/{}]{}",
             format!("{:?}", f.severity),
             sup.label,
             f.title,
             f.engine,
-            f.rule_id
+            f.rule_id,
+            // What a suppression refers to; `periscope suppress` takes it.
+            f.fingerprint
+                .as_ref()
+                .map_or_else(String::new, |p| format!("  fp:{}", p.id)),
         );
     }
     if let Some(sp) = &report.suppressions {
@@ -205,6 +209,14 @@ pub fn render_terminal(report: &ScanReport) -> String {
                 s.fingerprint,
                 s.author,
                 s.expires.map_or_else(String::new, |d| d.to_string())
+            );
+        }
+        for x in &r.refused {
+            let s = &sp.suppressions[x.suppression];
+            let _ = writeln!(
+                o,
+                "  REFUSED {} by {}: {}; the finding counts",
+                s.fingerprint, s.author, x.reason
             );
         }
         for &i in &r.unused {

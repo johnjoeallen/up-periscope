@@ -5,7 +5,9 @@
 //! Nothing here deletes a finding: suppressed findings stay in the report with
 //! the decision attached, and expired or unused suppressions are listed.
 
-use core_model::{Date, Finding, Suppression, SuppressionError, SuppressionStatus};
+use core_model::{
+    Date, Finding, Suppression, SuppressionError, SuppressionLimits, SuppressionStatus,
+};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -13,6 +15,15 @@ pub struct Applied {
     /// Index into the suppression list.
     pub suppression: usize,
     pub status: SuppressionStatus,
+}
+
+/// A suppression that matched a finding but policy does not allow it, so the
+/// finding still counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refused {
+    /// Index into the suppression list.
+    pub suppression: usize,
+    pub reason: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -26,6 +37,8 @@ pub struct SuppressionReport {
     pub unused: Vec<usize>,
     /// Several suppressions matched one finding; the first listed won.
     pub overlapping: Vec<usize>,
+    /// Matched a finding, but policy does not allow it: the finding counts.
+    pub refused: Vec<Refused>,
 }
 
 impl SuppressionReport {
@@ -48,13 +61,28 @@ pub enum ApplyError {
     MissingFingerprint(String),
 }
 
+/// [`apply_with_limits`] with nothing restricted.
+///
 /// # Errors
-/// Fails if any suppression is invalid or any finding has no fingerprint. A
-/// bad suppression list is rejected whole rather than half-applied.
+/// As [`apply_with_limits`].
 pub fn apply(
     findings: &[Finding],
     suppressions: &[Suppression],
     today: Date,
+) -> Result<SuppressionReport, ApplyError> {
+    apply_with_limits(findings, suppressions, today, &SuppressionLimits::default())
+}
+
+/// # Errors
+/// Fails if any suppression is invalid or any finding has no fingerprint. A
+/// bad suppression list is rejected whole rather than half-applied. A
+/// suppression that policy does not allow is not an error: it is refused,
+/// reported, and the finding counts.
+pub fn apply_with_limits(
+    findings: &[Finding],
+    suppressions: &[Suppression],
+    today: Date,
+    limits: &SuppressionLimits,
 ) -> Result<SuppressionReport, ApplyError> {
     for (index, s) in suppressions.iter().enumerate() {
         s.validate().map_err(|source| ApplyError::Invalid {
@@ -66,6 +94,7 @@ pub fn apply(
     let mut used = vec![false; suppressions.len()];
     let mut expired = vec![false; suppressions.len()];
     let mut overlapping = vec![false; suppressions.len()];
+    let mut refused: Vec<Refused> = Vec::new();
     let mut applied = Vec::with_capacity(findings.len());
 
     for f in findings {
@@ -81,6 +110,17 @@ pub fn apply(
             }
             if s.is_expired(today) {
                 expired[i] = true;
+                continue;
+            }
+            if let Err(reason) = limits.check(s, Some((f.category, f.severity))) {
+                // Counted as seen, so it is not also reported as unused.
+                used[i] = true;
+                if !refused.iter().any(|r| r.suppression == i) {
+                    refused.push(Refused {
+                        suppression: i,
+                        reason,
+                    });
+                }
                 continue;
             }
             used[i] = true;
@@ -111,5 +151,6 @@ pub fn apply(
         expired: idx(&expired),
         unused,
         overlapping: idx(&overlapping),
+        refused,
     })
 }

@@ -29,4 +29,6 @@ pub use language::Language;
 pub use measurement::Measurement;
 pub use revision::{CommitSha, ObjectIdError, TreeHash};
 pub use snapshot::{MetricSnapshot, METRIC_DEFINITIONS_VERSION, SNAPSHOT_METRICS};
-pub use suppression::{Date, Suppression, SuppressionError, SuppressionStatus, MIN_JUSTIFICATION};
+pub use suppression::{
+    Date, Suppression, SuppressionError, SuppressionLimits, SuppressionStatus, MIN_JUSTIFICATION,
+};

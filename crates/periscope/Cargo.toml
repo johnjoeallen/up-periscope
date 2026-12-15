@@ -9,12 +9,13 @@ repository.workspace = true
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+core-model = { path = "../core-model" }
 periscope-engines = { path = "../engines" }
 scanner = { path = "../scanner" }
+serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
-serde_json = "1"
 
 [lints]
 workspace = true

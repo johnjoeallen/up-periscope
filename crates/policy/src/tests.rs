@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use core_model::{
-    AnalysisKind, AnalysisRecord, AnalysisStatus, CommitSha, Completeness, Date, EngineStatus,
-    Measurement, MetricSnapshot, RepositoryId, METRIC_DEFINITIONS_VERSION,
+    AnalysisKind, AnalysisRecord, AnalysisStatus, Category, CommitSha, Completeness, Date,
+    EngineStatus, Measurement, MetricSnapshot, RepositoryId, Severity, METRIC_DEFINITIONS_VERSION,
 };
 use periscope_gate::{evaluate, Action, EngineRun, Evidence, GateResult, Subject};
 
-use crate::{resolve, BaselineSpec, Policy, PolicyError, ResolveContext};
+use crate::{resolve, suppression_limits, BaselineSpec, Policy, PolicyError, ResolveContext};
 
 const ORG: &str = r"
 version: 1
@@ -589,4 +589,111 @@ fn an_expired_exception_makes_the_gate_bite_again() {
         GateResult::Fail
     );
     let _: Date = "2026-10-01".parse().unwrap();
+}
+
+// ---- what may be suppressed ---------------------------------------------------------------
+
+const RULE: &str = "quality-gate:
+  conditions:
+    - id: r
+      metric: coverage.line
+      operator: greater_than_or_equal
+      value: 1
+";
+
+fn with(section: &str) -> Policy {
+    Policy::from_yaml(&format!("version: 1\n{section}\n"), "p.yaml").unwrap()
+}
+
+#[test]
+fn suppression_limits_parse() {
+    let p = with(
+        "suppressions:\n  require-expiry: true\n  max-lifetime-days: 90\n  never-suppress:\n    categories: [secret, security_vulnerability]\n    severities: [critical]",
+    );
+    let l = suppression_limits(Some(&p), None).unwrap();
+    assert!(l.require_expiry);
+    assert_eq!(l.max_lifetime_days, Some(90));
+    assert_eq!(
+        l.forbidden_categories,
+        [Category::Secret, Category::SecurityVulnerability]
+    );
+    assert_eq!(l.forbidden_severities, [Severity::Critical]);
+    // No policy says nothing is restricted.
+    assert!(suppression_limits(None, None).unwrap().is_unrestricted());
+    assert!(suppression_limits(Some(&with("")), None)
+        .unwrap()
+        .is_unrestricted());
+}
+
+#[test]
+fn suppression_mistakes_are_rejected() {
+    for bad in [
+        "suppressions:\n  max-lifetime-days: 0",
+        "suppressions:\n  max-lifetime-days: -3",
+        "suppressions:\n  never-suppress:\n    categories: [secrets]",
+        "suppressions:\n  never-suppress:\n    severities: [catastrophic]",
+        "suppressions:\n  never_suppress: {}",
+        "suppressions:\n  require-expiry: soon",
+    ] {
+        assert!(
+            Policy::from_yaml(&format!("version: 1\n{bad}\n"), "p.yaml").is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_repository_can_restrict_suppressions_further_but_not_less() {
+    let base = with("suppressions:\n  require-expiry: true\n  max-lifetime-days: 90\n  never-suppress:\n    categories: [secret]");
+
+    // Tighter: shorter, and more forbidden.
+    let tighter = with("suppressions:\n  max-lifetime-days: 30\n  never-suppress:\n    severities: [high, critical]\n    categories: [secret, bug]");
+    let l = suppression_limits(Some(&base), Some(&tighter)).unwrap();
+    assert_eq!(l.max_lifetime_days, Some(30));
+    assert!(l.require_expiry);
+    assert_eq!(
+        l.forbidden_categories,
+        [Category::Secret, Category::Bug],
+        "no duplicates"
+    );
+    assert_eq!(l.forbidden_severities, [Severity::High, Severity::Critical]);
+
+    // Silence is not loosening: the base still applies.
+    let l = suppression_limits(Some(&base), Some(&with(""))).unwrap();
+    assert_eq!((l.require_expiry, l.max_lifetime_days), (true, Some(90)));
+    assert_eq!(l.forbidden_categories, [Category::Secret]);
+
+    // Looser is refused.
+    for loose in [
+        "suppressions:\n  require-expiry: false",
+        "suppressions:\n  max-lifetime-days: 365",
+    ] {
+        let e = suppression_limits(Some(&base), Some(&with(loose)))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("base policy"), "{loose}: {e}");
+    }
+    // A repository on its own may set whatever it likes for itself.
+    assert!(
+        suppression_limits(None, Some(&with("suppressions:\n  require-expiry: false"))).is_ok()
+    );
+}
+
+#[test]
+fn resolve_carries_the_limits_and_refuses_a_loosening_repository() {
+    let base = Policy::from_yaml(
+        &format!("version: 1\nname: acme-org\nsuppressions:\n  max-lifetime-days: 60\n{RULE}"),
+        "org",
+    )
+    .unwrap();
+    let r = resolve(Some(&base), None, &ctx("2026-06-01")).unwrap();
+    assert_eq!(r.suppression_limits.max_lifetime_days, Some(60));
+
+    let loose = Policy::from_yaml(
+        "version: 1\nname: acme/payments\nsuppressions:\n  max-lifetime-days: 400\n",
+        "repo",
+    )
+    .unwrap();
+    let e = resolve(Some(&base), Some(&loose), &ctx("2026-06-01")).unwrap_err();
+    assert!(matches!(e, PolicyError::Inheritance(_)), "{e}");
 }

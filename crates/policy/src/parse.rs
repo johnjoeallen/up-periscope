@@ -1,4 +1,4 @@
-use core_model::Date;
+use core_model::{Category, Date, Severity};
 use periscope_gate::{
     Action, Condition, Expr, Gate, GateError, Operator, Requirements, Rule, WhenUnavailable,
 };
@@ -60,6 +60,17 @@ pub struct MergeSection {
     pub fail_on_analysis_error: Option<bool>,
 }
 
+/// What a policy says about suppressions. `None` and empty mean the policy is
+/// silent, which is different from saying "not required" when a base policy
+/// requires something.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SuppressionSection {
+    pub require_expiry: Option<bool>,
+    pub max_lifetime_days: Option<u32>,
+    pub never_suppress_categories: Vec<Category>,
+    pub never_suppress_severities: Vec<Severity>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PolicyRule {
     pub rule: Rule,
@@ -87,6 +98,7 @@ pub struct Policy {
     pub analysis: AnalysisSection,
     pub baseline: Option<BaselineSpec>,
     pub merge: MergeSection,
+    pub suppressions: SuppressionSection,
     pub rules: Vec<PolicyRule>,
     pub exceptions: Vec<Exception>,
 }
@@ -105,6 +117,8 @@ struct RawPolicy {
     quality_gate: RawGate,
     #[serde(default)]
     merge: RawMerge,
+    #[serde(default)]
+    suppressions: RawSuppressions,
     #[serde(default)]
     exceptions: Vec<RawException>,
 }
@@ -132,6 +146,24 @@ struct RawBaseline {
 struct RawGate {
     #[serde(default)]
     conditions: Vec<RawNode>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawSuppressions {
+    require_expiry: Option<bool>,
+    max_lifetime_days: Option<u32>,
+    #[serde(default)]
+    never_suppress: RawNeverSuppress,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawNeverSuppress {
+    #[serde(default)]
+    categories: Vec<Category>,
+    #[serde(default)]
+    severities: Vec<Severity>,
 }
 
 #[derive(Deserialize, Default)]
@@ -322,6 +354,13 @@ impl Policy {
             ));
         }
 
+        if raw.suppressions.max_lifetime_days == Some(0) {
+            return Err(PolicyError::Invalid(
+                src,
+                "suppressions.max-lifetime-days must be at least 1".into(),
+            ));
+        }
+
         let baseline = raw
             .baseline
             .map(|b| match (b.kind.replace('-', "_").as_str(), b.revision) {
@@ -445,6 +484,12 @@ impl Policy {
                 require_current_target_commit: raw.merge.require_current_target_commit,
                 require_complete_analysis: raw.merge.require_complete_analysis,
                 fail_on_analysis_error: raw.merge.fail_on_analysis_error,
+            },
+            suppressions: SuppressionSection {
+                require_expiry: raw.suppressions.require_expiry,
+                max_lifetime_days: raw.suppressions.max_lifetime_days,
+                never_suppress_categories: raw.suppressions.never_suppress.categories,
+                never_suppress_severities: raw.suppressions.never_suppress.severities,
             },
             rules,
             exceptions,

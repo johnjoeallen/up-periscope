@@ -895,6 +895,7 @@ name = "periscope"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "core-model",
  "periscope-engines",
  "scanner",
  "serde_json",

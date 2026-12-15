@@ -261,6 +261,7 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
         opts,
         &findings,
         plan.as_ref().and_then(|p| p.suppressions.as_deref()),
+        &plan.as_ref().map(|p| p.limits.clone()).unwrap_or_default(),
     )?;
     // Suppressed findings stay in the report but leave the active counts.
     let active_mask: Vec<bool> = (0..findings.len())
