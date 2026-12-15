@@ -18,7 +18,15 @@ pub fn render_json(report: &ScanReport) -> Result<String, serde_json::Error> {
 /// # Errors
 /// Fails only if serialisation fails.
 pub fn render_sarif(report: &ScanReport) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(&periscope_sarif::export(&report.findings))
+    let marks = report
+        .suppressions
+        .as_ref()
+        .map(|s| crate::suppressions::sarif_marks(&report.findings, s))
+        .unwrap_or_default();
+    serde_json::to_string_pretty(&periscope_sarif::export_with_suppressions(
+        &report.findings,
+        &marks,
+    ))
 }
 
 fn status_word(s: &EngineStatus) -> String {
@@ -124,14 +132,18 @@ pub fn render_terminal(report: &ScanReport) -> String {
         .findings
         .iter()
         .enumerate()
-        .map(|(i, f)| (f, classes.map(|c| &c[i])))
+        .map(|(i, f)| (f, classes.map(|c| &c[i]), suppression_tag(report, i)))
         .collect();
-    findings.sort_by(|(x, _), (y, _)| {
+    findings.sort_by(|(x, ..), (y, ..)| {
         y.severity
             .cmp(&x.severity)
             .then_with(|| x.location.cmp_path(&y.location))
     });
-    let _ = writeln!(o, "\nfindings: {}", findings.len());
+    let suppressed = findings.iter().filter(|(.., sup)| sup.removed).count();
+    let _ = writeln!(o, "\nfindings: {}", findings.len() - suppressed);
+    if suppressed > 0 {
+        let _ = writeln!(o, "  ({suppressed} suppressed, listed below)");
+    }
     for sev in [
         Severity::Critical,
         Severity::High,
@@ -139,12 +151,15 @@ pub fn render_terminal(report: &ScanReport) -> String {
         Severity::Low,
         Severity::Info,
     ] {
-        let n = findings.iter().filter(|(f, _)| f.severity == sev).count();
+        let n = findings
+            .iter()
+            .filter(|(f, _, sup)| f.severity == sev && !sup.removed)
+            .count();
         if n > 0 {
             let _ = writeln!(o, "  {sev:?}: {n}");
         }
     }
-    for (f, class) in findings {
+    for (f, class, sup) in findings {
         let at = f.location.as_ref().map_or_else(
             || "-".to_owned(),
             |l| format!("{}:{}", l.path, l.start_line),
@@ -162,12 +177,58 @@ pub fn render_terminal(report: &ScanReport) -> String {
         });
         let _ = writeln!(
             o,
-            "  {:<8} {tag}{at}  {} [{}/{}]",
+            "  {:<8} {}{tag}{at}  {} [{}/{}]",
             format!("{:?}", f.severity),
+            sup.label,
             f.title,
             f.engine,
             f.rule_id
         );
+    }
+    if let Some(sp) = &report.suppressions {
+        let r = &sp.report;
+        let _ = writeln!(
+            o,
+            "\nsuppressions  {} in file (sha256 {:.12}), judged on {}",
+            sp.suppressions.len(),
+            sp.file_sha256,
+            sp.today
+        );
+        for &i in &r.expired {
+            let s = &sp.suppressions[i];
+            let _ = writeln!(
+                o,
+                "  EXPIRED {} by {} (expired {}): the finding counts again",
+                s.fingerprint,
+                s.author,
+                s.expires.map_or_else(String::new, |d| d.to_string())
+            );
+        }
+        for &i in &r.unused {
+            let s = &sp.suppressions[i];
+            let _ = writeln!(
+                o,
+                "  unused  {} by {}: matches no finding, remove it",
+                s.fingerprint, s.author
+            );
+        }
+        for &i in &r.overlapping {
+            let s = &sp.suppressions[i];
+            let _ = writeln!(
+                o,
+                "  overlaps an earlier suppression: {} by {}",
+                s.fingerprint, s.author
+            );
+        }
+        let permanent = r
+            .applied
+            .iter()
+            .flatten()
+            .filter(|a| sp.suppressions[a.suppression].expires.is_none())
+            .count();
+        if permanent > 0 {
+            let _ = writeln!(o, "  {permanent} applied suppression(s) never expire");
+        }
     }
     if let Some(l) = &report.lifecycle {
         let _ = writeln!(
@@ -241,5 +302,37 @@ impl CmpPath for Option<core_model::Location> {
         let key =
             |l: &Option<core_model::Location>| l.as_ref().map(|l| (l.path.clone(), l.start_line));
         key(self).cmp(&key(other))
+    }
+}
+
+struct SuppressionMark {
+    /// `suppressed(accepted) ` for a recorded decision, else empty.
+    label: String,
+    /// Left out of the active counts.
+    removed: bool,
+}
+
+fn suppression_tag(report: &ScanReport, i: usize) -> SuppressionMark {
+    let Some(a) = report
+        .suppressions
+        .as_ref()
+        .and_then(|s| s.report.applied[i])
+    else {
+        return SuppressionMark {
+            label: String::new(),
+            removed: false,
+        };
+    };
+    let state = format!("{:?}", a.status).to_lowercase();
+    if a.status.removes_from_active() {
+        SuppressionMark {
+            label: format!("suppressed({state}) "),
+            removed: true,
+        }
+    } else {
+        SuppressionMark {
+            label: format!("{state} "),
+            removed: false,
+        }
     }
 }

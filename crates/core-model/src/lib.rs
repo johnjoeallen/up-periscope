@@ -8,11 +8,13 @@
 mod analysis;
 mod engine;
 mod finding;
+mod glob;
 mod ids;
 mod language;
 mod measurement;
 mod revision;
 mod snapshot;
+mod suppression;
 
 pub use analysis::{
     AnalysisKind, AnalysisRecord, AnalysisStatus, Completeness, IncompleteReason, MergeRevisions,
@@ -21,8 +23,10 @@ pub use engine::EngineStatus;
 pub use finding::{
     Category, Finding, FindingId, Fingerprint, FingerprintBasis, Location, LocationError, Severity,
 };
+pub use glob::glob_matches;
 pub use ids::{AnalysisId, RepositoryId};
 pub use language::Language;
 pub use measurement::Measurement;
 pub use revision::{CommitSha, ObjectIdError, TreeHash};
 pub use snapshot::{MetricSnapshot, METRIC_DEFINITIONS_VERSION};
+pub use suppression::{Date, Suppression, SuppressionError, SuppressionStatus, MIN_JUSTIFICATION};

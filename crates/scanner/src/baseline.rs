@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use core_model::{CommitSha, Completeness, Finding, IncompleteReason, Measurement, Severity};
 use periscope_engines::EngineDef;
-use periscope_fingerprint::{classify, ClassifyOptions, LifecycleReport, FINGERPRINT_VERSION};
+use periscope_fingerprint::{
+    classify, ClassifyOptions, LifecycleReport, Origin, FINGERPRINT_VERSION,
+};
 use periscope_git::Repo;
 use serde::{Deserialize, Serialize};
 
@@ -268,6 +270,7 @@ pub(crate) fn resolve(
 pub(crate) fn add_metrics(
     metrics: &mut BTreeMap<String, Measurement<f64>>,
     current: &[Finding],
+    active: &[bool],
     section: &LifecycleSection,
 ) {
     let Some(c) = &section.classification else {
@@ -277,9 +280,20 @@ pub(crate) fn add_metrics(
         return;
     };
     let count = |n: usize| Measurement::Value(n as f64);
+    // Suppressed findings are classified (identity is unaffected) but are
+    // not counted, like every other active-finding metric.
+    let live = || {
+        current
+            .iter()
+            .zip(&c.classes)
+            .zip(active)
+            .filter(|(_, a)| **a)
+            .map(|((f, k), _)| (f, k))
+    };
+    let is_new = |o: Origin| matches!(o, Origin::Introduced | Origin::Reopened);
     metrics.insert(
         "findings.new".into(),
-        count(c.counts.introduced + c.counts.reopened),
+        count(live().filter(|(_, k)| is_new(k.origin)).count()),
     );
     for (sev, name) in [
         (Severity::Critical, "critical"),
@@ -288,22 +302,18 @@ pub(crate) fn add_metrics(
         (Severity::Low, "low"),
         (Severity::Info, "info"),
     ] {
-        let n = current
-            .iter()
-            .zip(&c.classes)
-            .filter(|(f, k)| {
-                f.severity == sev
-                    && matches!(
-                        k.origin,
-                        periscope_fingerprint::Origin::Introduced
-                            | periscope_fingerprint::Origin::Reopened
-                    )
-            })
+        let n = live()
+            .filter(|(f, k)| f.severity == sev && is_new(k.origin))
             .count();
         metrics.insert(format!("findings.new.{name}"), count(n));
     }
-    metrics.insert("findings.worsened".into(), count(c.counts.worsened));
-    metrics.insert("findings.affected".into(), count(c.counts.affected));
-    metrics.insert("findings.existing".into(), count(c.counts.existing));
+    for (name, origin) in [
+        ("worsened", Origin::Worsened),
+        ("affected", Origin::Affected),
+        ("existing", Origin::Existing),
+    ] {
+        let n = live().filter(|(_, k)| k.origin == origin).count();
+        metrics.insert(format!("findings.{name}"), count(n));
+    }
     metrics.insert("findings.resolved".into(), count(c.counts.resolved));
 }

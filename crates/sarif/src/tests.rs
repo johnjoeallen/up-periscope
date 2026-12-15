@@ -226,3 +226,27 @@ fn export_carries_the_fingerprint_as_a_partial_fingerprint() {
         .get("partialFingerprints")
         .is_none());
 }
+
+#[test]
+fn suppressed_findings_stay_in_the_export_with_the_decision() {
+    use std::collections::HashMap;
+    let (a, b) = (finding(), finding());
+    let mut map = HashMap::new();
+    map.insert(
+        a.id,
+        crate::SarifSuppression {
+            status: "accepted",
+            justification: "known, tracked".into(),
+        },
+    );
+    let v = crate::export_with_suppressions(&[a, b], &map);
+    let results = &v["runs"][0]["results"];
+    assert_eq!(results.as_array().unwrap().len(), 2, "nothing is dropped");
+    assert_eq!(results[0]["suppressions"][0]["status"], "accepted");
+    assert_eq!(results[0]["suppressions"][0]["kind"], "external");
+    assert_eq!(
+        results[0]["suppressions"][0]["justification"],
+        "known, tracked"
+    );
+    assert!(results[1].get("suppressions").is_none());
+}

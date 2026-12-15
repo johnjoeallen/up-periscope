@@ -224,3 +224,30 @@ fn baseline_ref_reports_the_baseline_in_json() {
     assert_eq!(j["lifecycle"]["classification"]["counts"]["introduced"], 0);
     assert_eq!(j["snapshot"]["metrics"]["findings.new"]["value"], 0.0);
 }
+
+#[test]
+fn an_invalid_suppressions_file_is_a_config_error() {
+    let d = repo(&[("a.txt", "x\n")]);
+    let p = d.path().to_str().unwrap();
+    let f = d.path().join("../periscope-bad-suppressions.json");
+    fs::write(
+        &f,
+        r#"{"suppressions":[{"fingerprint":"0123456789abcdef0123456789abcdef","status":"accepted","justification":"ok","author":"a","created":"2026-01-01"}]}"#,
+    )
+    .unwrap();
+    let o = periscope(
+        &[
+            "scan",
+            "--repository",
+            p,
+            "--engines",
+            "shellcheck",
+            "--suppressions",
+            f.to_str().unwrap(),
+        ],
+        None,
+    );
+    fs::remove_file(&f).unwrap();
+    assert_eq!(code(&o), 2, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("justification"));
+}

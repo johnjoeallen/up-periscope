@@ -568,3 +568,155 @@ fn classification_requires_fingerprints() {
     let f = vec![finding("S", "a.py", 1)];
     assert!(classify(&f, &f, &ClassifyOptions::default()).is_err());
 }
+
+// ---- suppressions ----------------------------------------------------------
+
+use core_model::{Date, Suppression, SuppressionStatus};
+
+use crate::suppress::{apply, ApplyError};
+
+fn sup(fp: &str, status: SuppressionStatus) -> Suppression {
+    Suppression {
+        fingerprint: fp.to_owned(),
+        status,
+        justification: "reviewed with the security team".into(),
+        author: "ann".into(),
+        created: "2026-01-01".parse().unwrap(),
+        expires: Some("2026-12-31".parse().unwrap()),
+        scope: None,
+    }
+}
+
+fn today() -> Date {
+    "2026-06-01".parse().unwrap()
+}
+
+fn flagged() -> (Vec<Finding>, String) {
+    let a = files(&[("a.py", PY)]);
+    let fs = prints(&a, vec![finding("S307", "a.py", 4)]);
+    let id = fs[0].fingerprint.as_ref().unwrap().id.clone();
+    (fs, id)
+}
+
+#[test]
+fn a_matching_suppression_applies_and_survives_a_move() {
+    let (fs, id) = flagged();
+    let r = apply(&fs, &[sup(&id, SuppressionStatus::FalsePositive)], today()).unwrap();
+    assert!(r.is_suppressed(0));
+    assert_eq!(
+        r.applied[0].unwrap().status,
+        SuppressionStatus::FalsePositive
+    );
+    assert!(r.expired.is_empty() && r.unused.is_empty());
+
+    // The same code, moved and reformatted, has the same id.
+    let moved = files(&[(
+        "pkg/z.py",
+        &format!("import os\n\n{}", PY.replace("eval(data)", "eval( data )")),
+    )]);
+    let fs2 = prints(&moved, vec![finding("S307", "pkg/z.py", 6)]);
+    let r = apply(&fs2, &[sup(&id, SuppressionStatus::Accepted)], today()).unwrap();
+    assert!(r.is_suppressed(0));
+}
+
+#[test]
+fn editing_the_flagged_code_ends_the_suppression() {
+    let (_, id) = flagged();
+    let edited = files(&[("a.py", &PY.replace("eval(data)", "eval(data, {})"))]);
+    let fs = prints(&edited, vec![finding("S307", "a.py", 4)]);
+    let r = apply(&fs, &[sup(&id, SuppressionStatus::Accepted)], today()).unwrap();
+    assert!(!r.is_suppressed(0), "the finding is now different code");
+    assert_eq!(r.unused, [0], "and the old suppression is stale");
+}
+
+#[test]
+fn expired_suppressions_do_not_apply_and_are_listed() {
+    let (fs, id) = flagged();
+    let mut s = sup(&id, SuppressionStatus::Accepted);
+    s.expires = Some("2026-05-31".parse().unwrap());
+    let r = apply(&fs, &[s.clone()], today()).unwrap();
+    assert!(!r.is_suppressed(0));
+    assert_eq!(r.expired, [0]);
+    assert!(
+        r.unused.is_empty(),
+        "expired is reported as expired, not as unused"
+    );
+
+    // Still valid on its last day.
+    let r = apply(&fs, &[s], "2026-05-31".parse().unwrap()).unwrap();
+    assert!(r.is_suppressed(0));
+}
+
+#[test]
+fn scope_limits_a_suppression_to_matching_paths() {
+    let src = "def f(a):\n    eval(a)\n";
+    let f = files(&[("legacy/a.py", src), ("src/b.py", src)]);
+    let fs = prints(
+        &f,
+        vec![finding("S", "legacy/a.py", 2), finding("S", "src/b.py", 2)],
+    );
+    let id = fs[0].fingerprint.as_ref().unwrap().id.clone();
+    assert_eq!(
+        fs[1].fingerprint.as_ref().unwrap().id,
+        id,
+        "same code, same id"
+    );
+    let mut s = sup(&id, SuppressionStatus::Suppressed);
+    s.scope = Some("legacy/*".into());
+    let r = apply(&fs, &[s], today()).unwrap();
+    assert!(r.is_suppressed(0));
+    assert!(!r.is_suppressed(1));
+}
+
+#[test]
+fn under_review_is_recorded_but_still_counts() {
+    let (fs, id) = flagged();
+    let r = apply(&fs, &[sup(&id, SuppressionStatus::UnderReview)], today()).unwrap();
+    assert_eq!(r.applied[0].unwrap().status, SuppressionStatus::UnderReview);
+    assert!(!r.is_suppressed(0));
+    assert!(r.unused.is_empty());
+}
+
+#[test]
+fn overlapping_suppressions_use_the_first_and_flag_the_rest() {
+    let (fs, id) = flagged();
+    let r = apply(
+        &fs,
+        &[
+            sup(&id, SuppressionStatus::Accepted),
+            sup(&id, SuppressionStatus::FalsePositive),
+        ],
+        today(),
+    )
+    .unwrap();
+    assert_eq!(r.applied[0].unwrap().suppression, 0);
+    assert_eq!(r.overlapping, [1]);
+}
+
+#[test]
+fn unmatched_suppressions_are_unused() {
+    let (fs, _) = flagged();
+    let r = apply(
+        &fs,
+        &[sup(&"0".repeat(32), SuppressionStatus::Accepted)],
+        today(),
+    )
+    .unwrap();
+    assert!(!r.is_suppressed(0));
+    assert_eq!(r.unused, [0]);
+}
+
+#[test]
+fn an_invalid_list_is_rejected_whole() {
+    let (fs, id) = flagged();
+    let mut bad = sup(&id, SuppressionStatus::Accepted);
+    bad.justification = "ok".into();
+    let e = apply(&fs, &[sup(&id, SuppressionStatus::Accepted), bad], today()).unwrap_err();
+    assert!(matches!(e, ApplyError::Invalid { index: 1, .. }), "{e:?}");
+
+    let unprinted = vec![finding("S", "a.py", 1)];
+    assert!(matches!(
+        apply(&unprinted, &[], today()),
+        Err(ApplyError::MissingFingerprint(_))
+    ));
+}

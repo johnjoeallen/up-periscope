@@ -4,7 +4,7 @@
 mod export;
 mod import;
 
-pub use export::export;
+pub use export::{export, export_with_suppressions, SarifSuppression};
 pub use import::{import, ImportIssue, ImportOptions, ImportReport};
 
 #[derive(Debug, thiserror::Error)]

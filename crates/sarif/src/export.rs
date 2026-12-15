@@ -1,11 +1,29 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use core_model::{Finding, Location, Severity};
+use core_model::{Finding, FindingId, Location, Severity};
 use serde_json::{json, Value};
 
 /// Serialises findings as SARIF 2.1.0, one run per engine.
 #[must_use]
 pub fn export(findings: &[Finding]) -> Value {
+    export_with_suppressions(findings, &HashMap::new())
+}
+
+/// A suppression to attach to a result (SARIF 3.35).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SarifSuppression {
+    /// `accepted` or `underReview`.
+    pub status: &'static str,
+    pub justification: String,
+}
+
+/// Like [`export`], marking the given findings as suppressed. Suppressed
+/// findings stay in the output so consumers see the decision.
+#[must_use]
+pub fn export_with_suppressions(
+    findings: &[Finding],
+    suppressed: &HashMap<FindingId, SarifSuppression>,
+) -> Value {
     let mut by_engine: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
     for f in findings {
         by_engine.entry(&f.engine).or_default().push(f);
@@ -37,7 +55,10 @@ pub fn export(findings: &[Finding]) -> Value {
                     })
                 })
                 .collect();
-            let results: Vec<Value> = fs.iter().map(|f| result(f)).collect();
+            let results: Vec<Value> = fs
+                .iter()
+                .map(|f| result(f, suppressed.get(&f.id)))
+                .collect();
             json!({
                 "tool": { "driver": { "name": engine, "rules": rules } },
                 "results": results,
@@ -81,7 +102,7 @@ fn location(l: &Location) -> Value {
     json!({ "physicalLocation": { "artifactLocation": { "uri": l.path }, "region": region(l) } })
 }
 
-fn result(f: &Finding) -> Value {
+fn result(f: &Finding, suppression: Option<&SarifSuppression>) -> Value {
     let mut r = json!({
         "ruleId": f.rule_id,
         "level": level(f.severity),
@@ -97,6 +118,13 @@ fn result(f: &Finding) -> Value {
     }
     if let Some(fp) = &f.fingerprint {
         r["partialFingerprints"] = json!({ format!("periscope/v{}", fp.version): fp.id });
+    }
+    if let Some(sp) = suppression {
+        r["suppressions"] = json!([{
+            "kind": "external",
+            "status": sp.status,
+            "justification": sp.justification,
+        }]);
     }
     if !f.related_locations.is_empty() {
         r["relatedLocations"] = Value::Array(f.related_locations.iter().map(location).collect());

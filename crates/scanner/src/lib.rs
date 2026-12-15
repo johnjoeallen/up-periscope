@@ -6,11 +6,15 @@ mod baseline;
 mod metrics;
 mod render;
 mod scan;
+mod suppressions;
 
 pub use baseline::{BaselineChoice, BaselineSource, LifecycleSection};
 pub use metrics::CoverageSection;
 pub use render::{render_json, render_sarif, render_terminal};
-pub use scan::{exit_code, scan, EngineSummary, ScanError, ScanOptions, ScanReport, Scope};
+pub use scan::{
+    exit_code, scan, today_utc, EngineSummary, ScanError, ScanOptions, ScanReport, Scope,
+};
+pub use suppressions::SuppressionSection;
 
 /// Process exit codes (P1§26). `1` is reserved for a failed quality gate,
 /// which arrives with the gate engine in Phase 5.
