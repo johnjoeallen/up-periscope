@@ -48,6 +48,7 @@ fn sh(id: &str, script: &str) -> EngineDef {
         program: "sh".into(),
         args: vec!["-c".into(), script.into()],
         version_args: vec![],
+        tested_version: None,
         output: OutputMode::Stdout,
         parser: Parser::Sarif,
         ok_exit_codes: vec![0],
@@ -1499,4 +1500,30 @@ fn the_policys_baseline_is_used_unless_a_flag_overrides_it() {
         GateResult::Incomplete,
         "and without a baseline new findings are unavailable"
     );
+}
+
+#[test]
+fn an_unverified_tool_version_is_reported_without_changing_the_result() {
+    let d = repo();
+    commit(d.path(), "a.py", "x = 1\n");
+    let mut e = grepper();
+    e.version_args = vec!["-c".into(), "echo 9.9.9".into()];
+    e.tested_version = Some("1.0.0".into());
+    let r = scan(&opts(&d), vec![e]).unwrap();
+
+    assert_eq!(
+        exit_code(&r),
+        exit::OK,
+        "a warning does not make the scan incomplete"
+    );
+    assert!(r.analysis.completeness.is_complete());
+    assert_eq!(r.engines[0].version.as_deref(), Some("9.9.9"));
+    assert_eq!(r.engines[0].warnings.len(), 1);
+    let t = render_terminal(&r);
+    assert!(
+        t.contains("warning:") && t.contains("9.9.9") && t.contains("1.0.0"),
+        "{t}"
+    );
+    let j: serde_json::Value = serde_json::from_str(&render_json(&r).unwrap()).unwrap();
+    assert_eq!(j["engines"][0]["warnings"].as_array().unwrap().len(), 1);
 }

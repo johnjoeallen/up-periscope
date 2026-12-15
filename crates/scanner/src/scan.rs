@@ -116,6 +116,8 @@ pub struct EngineSummary {
     pub findings: usize,
     /// Results the engine produced that could not be imported.
     pub issues: Vec<String>,
+    /// Notes that do not change completeness, such as an unverified tool version.
+    pub warnings: Vec<String>,
     pub duration_ms: u128,
     pub required: bool,
 }
@@ -328,6 +330,7 @@ pub fn scan(opts: &ScanOptions, engines: Vec<EngineDef>) -> Result<ScanReport, S
             status: r.status.clone(),
             findings: r.findings.len(),
             issues: r.issues.clone(),
+            warnings: r.warnings.clone(),
             duration_ms: r.duration.as_millis(),
             required: required.contains(&r.engine),
         })
