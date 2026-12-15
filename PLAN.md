@@ -131,6 +131,9 @@ clone and scan on their own come later (Phase 7), and use the same stored format
 8. **Operations.** Audit log, health and readiness, Prometheus metrics, graceful
    shutdown, a Compose deployment.
 
+9. **Suppressions and their approval.** See *Suppressions* below. Needs slices 5
+   (identity) and 6 (server-side verification); the editing screens come in Phase 10.
+
 - **Exit:** a CI job on this repo uploads PR and `main` scans to a single-server
   deployment, and the stored gate verdict for a PR equals what `scan` printed.
 
@@ -165,9 +168,9 @@ Postgres job queue (Phase 7 with providers).
 - **Exit:** the platform works unchanged with AI off, and AI findings are visibly distinct from deterministic ones.
 
 ### Phase 10 — Web UI (P1§29, P2§20–21)
-- Svelte, embedded in the binary. Repo, branch, PR and commit navigation, with the analysis id and commit always visible.
+- Server-rendered pages with htmx, embedded in the binary (decision 5). Repo, branch, PR and commit navigation, with the analysis id and commit always visible.
 - Findings search via Postgres FTS and trigram. Source view, diff, coverage and duplication overlays.
-- Gate explanation with drill-down. Review workflows. Dashboards and a metrics query API.
+- Gate explanation with drill-down. Review workflows, including requesting, approving, rejecting and revoking suppressions. Dashboards and a metrics query API.
 - **Exit:** it is always unambiguous which revision a result refers to.
 
 ### Phase 11 — Breadth & hardening (P1§30–32, §39–40, §44)
@@ -182,6 +185,70 @@ Postgres job queue (Phase 7 with providers).
 - Each phase updates docs and the OpenAPI spec as it ships.
 - Dependencies are checked for licence compatibility before they're added (P1§43).
 
+## Suppressions (design)
+
+A suppression says "this finding is known and deliberately not counted". It changes
+gate verdicts, so it is treated like policy: it needs an author the system knows,
+a reason, an expiry, and **approval by someone other than the requester**.
+
+**Two sources, one rule set.** The same validation (justification, expiry, scope,
+fingerprint match) applies to both, and the server applies their union, showing
+each entry's origin.
+
+| | Git file | Database |
+|---|---|---|
+| Where | `.periscope/suppressions.json`, read from the **target** commit | per project, created in the UI or API |
+| Who writes it | anyone, by pull request | an authenticated user |
+| **Approval** | the review of the policy-only pull request (`.periscope/` changes are never auto-passed, and need required reviewers in the Git provider) | **an approval workflow in Periscope (below)** |
+| Author | the `author` field, vouched for by the review | the authenticated user, never typed |
+| Needs a server | no, works in the local CLI | yes |
+| History | Git | append-only events in the database |
+
+**Approval model for database suppressions.**
+- **Lifecycle:** `requested` -> `approved` | `rejected` | `withdrawn`; an approved one
+  becomes `expired` or `revoked`. Only `approved` suppressions remove a finding from
+  the active counts. A pending request leaves the finding counted, like
+  `under_review` today.
+- **Separation of duties:** the approver must differ from the requester. A person
+  cannot approve a suppression of a finding introduced by a pull request they
+  authored.
+- **Who may approve:** a project role (`suppression-approver`), checked when the
+  approval is given. Policy can require more for riskier findings: for example two
+  approvers, or a security role, for high severity; and never for some categories
+  (secrets).
+- **Scope:** a suppression is for a project, a branch, or a single pull request. A
+  request raised on a pull request defaults to that pull request only; a
+  project-wide one needs the project role.
+- **Expiry:** policy can require an expiry and cap its length. "Never expires"
+  needs elevated permission and is always shown.
+- **Auto-approval** (optional, off by default): policy may name low-risk severities
+  that are approved on request. Each is still recorded and audited as such.
+- **Immutable and audited:** every request, approval, rejection, withdrawal,
+  revocation and expiry is an event row that is never edited. The approver's
+  identity and role at the time are kept. Losing the role later does not rewrite
+  history; the suppression stays valid until it expires or is revoked.
+- **Policy lives in `repo.yaml`:** a `suppressions` section (approvals required by
+  severity and category, maximum lifetime, auto-approve list), read from the target
+  branch like the rest of the policy. The organisation policy can set mandatory
+  floors a repository cannot lower. Today `repo.yaml` rejects unknown sections, so
+  this is added with the feature.
+- **Git-file entries on the server** count as approved by virtue of having been
+  merged to the target branch; the server records the commit they came from. The
+  same policy limits apply: a Git file cannot suppress what policy forbids
+  suppressing, and a Git entry cannot lower a policy minimum either.
+- **Conflicts:** if the two sources disagree about a fingerprint, the report flags
+  it and the stricter outcome applies.
+
+**CI and the server agree.** The server is the authority. `scan --server` fetches the
+project's active suppressions and policy before evaluating, and the exit code follows
+the server's verdict, so a suppression approved in the UI is honoured by CI and a
+pending one is not. Without a server the Git file is the only source.
+
+**Until then (CLI only):** show the fingerprint id in the terminal report, and a
+`periscope suppress` command that appends a valid file entry (date and author filled
+in). Policy limits (what may be suppressed) are enforced locally too, from
+`repo.yaml`.
+
 ## Decisions (resolved)
 1. **Language:** Rust.
 2. **Milestone 1:** Phases 0–5, then stop. That is the scanner, the findings and metrics model, and the gate engine, with no server, providers or UI. Phases 6 onwards are planned but not scheduled.
@@ -193,7 +260,9 @@ Postgres job queue (Phase 7 with providers).
 6. **Who runs scans (Phase 6):** CI runs the scanner and uploads the report; the server stores and serves it. Server-side workers are later and reuse the stored format.
 7. **Project identity:** a project is a repository identified by a canonical URI, written to by a per-project token. The server re-evaluates every gate itself and never records an uploaded verdict as authoritative.
 8. **Policy for push scans:** `.periscope/repo.yaml` from the commit's parent. Policy for PR scans is the target branch's (decided earlier).
-9. **Runtime images (to do):** the deployed image stays small. A separate `scan` image carries `git`, gitleaks, ruff and shellcheck. Git objects written by the trial merge must go to a scratch object directory, and `safe.directory` must be set per command, so a read-only mounted checkout works.
+9. **Runtime images:** the deployed image stays small. A separate `scan` image carries `git`, gitleaks, ruff and shellcheck. The trial merge writes to a scratch object directory and `safe.directory` is set per command, so a read-only or foreign-owned mounted checkout works (done). Publishing the scan image needs the Forgejo registry (not confirmed).
+10. **Suppression sources:** a Git file (approved by review of the policy-only pull request) and database entries (approved through Periscope's own workflow). Both are validated alike and the server applies the union.
+11. **Suppression approval:** database suppressions need an approver other than the requester, with a project role, scope and expiry limits, and an append-only audit trail. Policy sets what may be suppressed and how many approvals it takes. The server is the authority, and CI follows its verdict.
 
 ### UI templating options considered
 | Option | Fit |
