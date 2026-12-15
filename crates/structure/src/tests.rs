@@ -348,3 +348,22 @@ fn function_line_spans() {
     let m = f(Language::Python, PY, "simple");
     assert_eq!((m.start_line, m.end_line, m.lines), (1, 2, 2));
 }
+
+// ---- tokens ----------------------------------------------------------------
+
+#[test]
+fn tokens_skip_comments_and_keep_order_and_lines() {
+    let src = "x = 1  # note\n# whole line\ny = x + 2\n";
+    let t = crate::tokenise(Language::Python, src).unwrap();
+    let texts: Vec<_> = t.iter().map(|k| &src[k.start_byte..k.end_byte]).collect();
+    assert_eq!(texts, ["x", "=", "1", "y", "=", "x", "+", "2"]);
+    assert_eq!(t[0].start_line, 1);
+    assert_eq!(t[3].start_line, 3);
+    assert!(t[0].is_identifier() && !t[0].is_literal());
+    assert!(t[2].is_literal());
+}
+
+#[test]
+fn tokenise_rejects_unsupported_languages() {
+    assert!(crate::tokenise(Language::Sql, "select 1").is_err());
+}

@@ -6,7 +6,7 @@ use crate::lang::{spec, Spec};
 use crate::lines::{count, LineCounts};
 
 const MAX_SOURCE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_TREE_DEPTH: usize = 1000;
+pub(crate) const MAX_TREE_DEPTH: usize = 1000;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StructureError {
@@ -100,7 +100,7 @@ pub fn analyse(language: Language, source: &str) -> Result<FileStructure, Struct
     Ok(out)
 }
 
-fn depth_exceeds(root: Node<'_>, max: usize) -> bool {
+pub(crate) fn depth_exceeds(root: Node<'_>, max: usize) -> bool {
     let mut cursor = root.walk();
     let mut depth = 0usize;
     loop {

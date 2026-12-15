@@ -902,6 +902,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "periscope-duplication"
+version = "0.0.0"
+dependencies = [
+ "core-model",
+ "periscope-structure",
+ "serde",
+]
+
+[[package]]
 name = "periscope-engines"
 version = "0.0.0"
 dependencies = [
