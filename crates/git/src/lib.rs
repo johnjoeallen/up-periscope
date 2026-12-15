@@ -336,6 +336,44 @@ impl Repo {
         Ok(parse_changed_lines(&String::from_utf8_lossy(&raw)))
     }
 
+    /// Files renamed or copied-and-removed between `base` and `head`, as
+    /// old path -> new path (Git's rename detection, 60% similarity).
+    ///
+    /// # Errors
+    /// Fails if either commit is missing.
+    pub fn renamed_files(
+        &self,
+        base: &CommitSha,
+        head: &CommitSha,
+    ) -> Result<std::collections::BTreeMap<String, String>, GitError> {
+        let raw = self.git(&[
+            "diff",
+            "--name-status",
+            "-z",
+            "-M60%",
+            "--diff-filter=R",
+            base.as_str(),
+            head.as_str(),
+            "--",
+        ])?;
+        // With -z each entry is "R<score>\0old\0new\0".
+        let mut parts = raw.split(|b| *b == 0).filter(|p| !p.is_empty());
+        let mut out = std::collections::BTreeMap::new();
+        while let Some(status) = parts.next() {
+            if !status.starts_with(b"R") {
+                continue;
+            }
+            let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
+                break;
+            };
+            out.insert(
+                String::from_utf8_lossy(old).into_owned(),
+                String::from_utf8_lossy(new).into_owned(),
+            );
+        }
+        Ok(out)
+    }
+
     /// The unified diff between two commits.
     ///
     /// # Errors

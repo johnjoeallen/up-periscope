@@ -134,6 +134,7 @@ fn finding() -> Finding {
         related_locations: vec![Location::new("src/b.py", 1, 1, None, None).unwrap()],
         cwe: vec![79],
         cve: vec![],
+        fingerprint: None,
     }
 }
 
@@ -201,4 +202,27 @@ fn absolute_uris_under_the_checkout_become_relative() {
         2,
         "outside the root, or merely sharing its prefix, is rejected"
     );
+}
+
+#[test]
+fn export_carries_the_fingerprint_as_a_partial_fingerprint() {
+    let mut f = finding();
+    f.fingerprint = Some(core_model::Fingerprint {
+        version: 1,
+        id: "abc123".into(),
+        context: String::new(),
+        symbol: None,
+        path: None,
+        line: None,
+        basis: core_model::FingerprintBasis::Tokens,
+    });
+    let v = export(&[f]);
+    assert_eq!(
+        v["runs"][0]["results"][0]["partialFingerprints"]["periscope/v1"],
+        "abc123"
+    );
+    let none = export(&[finding()]);
+    assert!(none["runs"][0]["results"][0]
+        .get("partialFingerprints")
+        .is_none());
 }

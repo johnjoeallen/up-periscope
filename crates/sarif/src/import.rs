@@ -257,6 +257,7 @@ fn convert(run: &Run, r: &SarifResult, opts: &ImportOptions) -> Result<Finding, 
         related_locations,
         cwe,
         cve: Vec::new(),
+        fingerprint: None,
     })
 }
 

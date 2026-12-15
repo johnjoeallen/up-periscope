@@ -483,3 +483,30 @@ fn snapshot_is_rendered_and_serialised() {
     );
     assert_eq!(j["snapshot"]["metrics"]["source.lines"]["state"], "value");
 }
+
+#[test]
+fn scan_findings_carry_fingerprints_that_survive_line_shifts() {
+    let d = repo(); // a.txt holds "committed"
+    let first = scan(&opts(&d), vec![emitting("fake")]).unwrap();
+    let fp1 = first.findings[0]
+        .fingerprint
+        .clone()
+        .expect("fingerprinted");
+
+    // Shift the flagged line down; the engine still reports it at line 1.
+    commit(d.path(), "a.txt", "\n\n# header\ncommitted\n");
+    let engine = sh(
+        "fake",
+        &format!(
+            "cat <<'EOF'\n{}\nEOF",
+            SARIF.replace("\"startLine\":1", "\"startLine\":4")
+        ),
+    );
+    let second = scan(&opts(&d), vec![engine]).unwrap();
+    let fp2 = second.findings[0].fingerprint.clone().unwrap();
+    assert_ne!(fp1.line, fp2.line);
+    assert_eq!(fp1.id, fp2.id, "same flagged code, different line");
+
+    let j: serde_json::Value = serde_json::from_str(&render_json(&first).unwrap()).unwrap();
+    assert_eq!(j["findings"][0]["fingerprint"]["id"], fp1.id);
+}

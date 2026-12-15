@@ -126,6 +126,37 @@ fn normalise_path(raw: &str) -> Result<String, LocationError> {
     }
 }
 
+/// What a fingerprint was derived from; weaker bases give weaker identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FingerprintBasis {
+    /// Parse-tree tokens of the flagged code: robust to formatting and comments.
+    Tokens,
+    /// Whitespace-normalised text of the flagged lines (no parser available).
+    Text,
+    /// The finding has no source location; identity comes from its rule and title.
+    NoLocation,
+}
+
+/// A finding's identity independent of file path, line numbers and formatting
+/// (P1§8). Two findings with the same `id` are *candidates* for being the same
+/// finding; the matcher decides using the other fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint {
+    pub version: u8,
+    /// Hash of engine, rule and the flagged code.
+    pub id: String,
+    /// Hash of the code surrounding the finding; tells apart identical
+    /// findings in different places.
+    pub context: String,
+    /// Enclosing function or type, when known.
+    pub symbol: Option<String>,
+    pub path: Option<String>,
+    /// First line, kept to order findings that are otherwise identical.
+    pub line: Option<u32>,
+    pub basis: FingerprintBasis,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub id: FindingId,
@@ -146,6 +177,8 @@ pub struct Finding {
     pub related_locations: Vec<Location>,
     pub cwe: Vec<u32>,
     pub cve: Vec<String>,
+    /// Stable identity across revisions; set by the fingerprinter.
+    pub fingerprint: Option<Fingerprint>,
 }
 
 #[cfg(test)]
