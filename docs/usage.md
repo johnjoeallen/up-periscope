@@ -123,6 +123,7 @@ completeness alone.
 | `--coverage FILE[,FILE]` | add coverage reports; unit and integration reports are merged |
 | `--exclude GLOB[,GLOB]` | leave paths out of metrics and duplication (not out of the engines) |
 | `--suppressions FILE` | accept findings with a justification, owner and expiry. Refused when a gate is in force: suppressions then come from `.periscope/suppressions.json` on the target |
+| `periscope <command> --help` | the full reference for a command, with examples and exit codes (`-h` for the short form) |
 | `periscope suppress --fingerprint ID ...` | append a validated entry to the suppressions file; the id is the `fp:` value in the terminal report |
 | `--baseline-ref REV` / `--baseline-report FILE` / `--no-baseline` | choose what "new" is measured against |
 | `--repo-name NAME` | the name policy exceptions are scoped to (default: the directory name) |

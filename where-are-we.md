@@ -7,7 +7,7 @@
 > up to date as things change; it is not a log of what was done. For the
 > intended end state see [PROMPT.md](PROMPT.md) and [PLAN.md](PLAN.md).
 
-Last updated: 2026-12-15, against `main` at `150d665`.
+Last updated: 2026-12-16, against `main` at `d944050`.
 
 ## What it is today
 
@@ -34,6 +34,9 @@ machine and nothing is saved.
   findings classed as introduced, existing, worsened, affected or resolved
   (matched by a fingerprint that survives moved lines, renamed files and
   reformatting), and coverage of the changed lines.
+- **Built-in help.** `periscope --help`, `periscope scan --help` and
+  `periscope suppress --help` give the full reference: what each mode reports,
+  every option, worked examples and the exit codes (`-h` gives the short form).
 - **Suppressions** with justification, author, expiry and scope; suppressed
   findings stay in the report but leave the active counts. Each finding shows its
   `fp:` fingerprint, and `periscope suppress` appends a validated entry to
