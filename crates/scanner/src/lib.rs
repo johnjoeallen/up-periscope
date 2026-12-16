@@ -16,7 +16,9 @@ pub use render::{render_json, render_sarif, render_terminal};
 pub use scan::{
     exit_code, scan, today_utc, EngineSummary, ScanError, ScanOptions, ScanReport, Scope,
 };
-pub use suppressions::SuppressionSection;
+pub use suppressions::{
+    add_suppression, finding_in_report, policy_limits, AddError, AddRequest, SuppressionSection,
+};
 
 /// Process exit codes (P1§26). `1` is reserved for a failed quality gate,
 /// which arrives with the gate engine in Phase 5.

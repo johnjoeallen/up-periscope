@@ -1527,3 +1527,168 @@ fn an_unverified_tool_version_is_reported_without_changing_the_result() {
     let j: serde_json::Value = serde_json::from_str(&render_json(&r).unwrap()).unwrap();
     assert_eq!(j["engines"][0]["warnings"].as_array().unwrap().len(), 1);
 }
+
+// ---- what policy allows to be suppressed ---------------------------------------------------
+
+fn suppression_entry(fp: &str, expires: Option<&str>) -> String {
+    let mut e = serde_json::json!({
+        "fingerprint": fp, "status": "accepted",
+        "justification": "reviewed and accepted by security", "author": "ann",
+        "created": "2026-12-01" });
+    if let Some(x) = expires {
+        e["expires"] = x.into();
+    }
+    serde_json::json!({ "suppressions": [e] }).to_string()
+}
+
+/// The fingerprint of the one finding `DIRTY` produces.
+fn dirty_fingerprint(d: &TempDir) -> String {
+    branch(d, "probe");
+    commit(d.path(), "b.py", DIRTY);
+    let probe = scan(&opts(d), vec![grepper()]).unwrap();
+    git(d.path(), &["checkout", "-q", "main"]);
+    probe.findings[0].fingerprint.as_ref().unwrap().id.clone()
+}
+
+#[test]
+fn a_suppression_policy_forbids_is_refused_and_the_gate_still_fails() {
+    let policy = format!("{POLICY}suppressions:\n  never-suppress:\n    severities: [high]\n");
+    let d = gated(Some(&policy));
+    let fp = dirty_fingerprint(&d);
+    commit_in(
+        d.path(),
+        ".periscope/suppressions.json",
+        &suppression_entry(&fp, Some("2099-01-01")),
+    );
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::Fail, "{}", render_terminal(&r));
+    assert_eq!(exit_code(&r), exit::GATE_FAILED);
+    let t = render_terminal(&r);
+    assert!(
+        t.contains("REFUSED") && t.contains("High") && t.contains("the finding counts"),
+        "{t}"
+    );
+    assert_eq!(
+        r.snapshot.get("suppressions.refused"),
+        Measurement::Value(1.0)
+    );
+    assert_eq!(
+        r.snapshot.get("findings.suppressed"),
+        Measurement::Value(0.0)
+    );
+}
+
+#[test]
+fn a_required_expiry_refuses_an_open_ended_suppression_until_it_has_one() {
+    let policy =
+        format!("{POLICY}suppressions:\n  require-expiry: true\n  max-lifetime-days: 90\n");
+    let d = gated(Some(&policy));
+    let fp = dirty_fingerprint(&d);
+    commit_in(
+        d.path(),
+        ".periscope/suppressions.json",
+        &suppression_entry(&fp, None),
+    );
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::Fail);
+    assert!(
+        render_terminal(&r).contains("requires an expiry"),
+        "{}",
+        render_terminal(&r)
+    );
+
+    // Too long: created 2026-12-01, so more than 90 days takes it past 2027-03-01.
+    git(d.path(), &["checkout", "-q", "main"]);
+    commit_in(
+        d.path(),
+        ".periscope/suppressions.json",
+        &suppression_entry(&fp, Some("2027-06-01")),
+    );
+    assert_eq!(verdict(&run(&d, "f")), GateResult::Fail);
+
+    // Within the limit it applies.
+    commit_in(
+        d.path(),
+        ".periscope/suppressions.json",
+        &suppression_entry(&fp, Some("2027-02-01")),
+    );
+    let r = run(&d, "f");
+    assert_eq!(verdict(&r), GateResult::Pass, "{}", render_terminal(&r));
+    assert_eq!(
+        r.snapshot.get("suppressions.refused"),
+        Measurement::Value(0.0)
+    );
+}
+
+#[test]
+fn the_organisation_can_forbid_what_the_repository_would_allow() {
+    // The repository says nothing; the organisation forbids suppressing high findings.
+    let (_keep, org) = org_file(&format!(
+        "{ORG}suppressions:\n  never-suppress:\n    severities: [high]\n"
+    ));
+    let d = gated(Some(POLICY));
+    let fp = dirty_fingerprint(&d);
+    commit_in(
+        d.path(),
+        ".periscope/suppressions.json",
+        &suppression_entry(&fp, Some("2099-01-01")),
+    );
+    branch(&d, "f");
+    commit(d.path(), "b.py", DIRTY);
+
+    let without = run(&d, "f");
+    assert_eq!(
+        verdict(&without),
+        GateResult::Pass,
+        "no limit without the organisation"
+    );
+
+    let mut o = pr_of(&d, "f");
+    o.policy_base = Some(org);
+    let with = scan(&o, vec![grepper()]).unwrap();
+    assert_eq!(
+        verdict(&with),
+        GateResult::Fail,
+        "{}",
+        render_terminal(&with)
+    );
+    assert!(render_terminal(&with).contains("REFUSED"));
+}
+
+#[test]
+fn a_repository_loosening_the_organisations_limits_is_not_trusted() {
+    let (_keep, org) = org_file(&format!("{ORG}suppressions:\n  max-lifetime-days: 30\n"));
+    let policy = format!("{POLICY}suppressions:\n  max-lifetime-days: 400\n");
+    let d = gated(Some(&policy));
+    branch(&d, "f");
+    commit(d.path(), "b.py", CLEAN);
+    let mut o = pr_of(&d, "f");
+    o.policy_base = Some(org);
+    let r = scan(&o, vec![grepper()]).unwrap();
+    // Judged by the organisation alone, and a person must look.
+    assert_eq!(
+        verdict(&r),
+        GateResult::ReviewRequired,
+        "{}",
+        render_terminal(&r)
+    );
+    assert!(render_terminal(&r).contains("could not be used"));
+}
+
+#[test]
+fn findings_show_the_fingerprint_a_suppression_refers_to() {
+    let d = repo();
+    commit(d.path(), "b.py", DIRTY);
+    let r = scan(&opts(&d), vec![grepper()]).unwrap();
+    let id = &r.findings[0].fingerprint.as_ref().unwrap().id;
+    assert!(
+        render_terminal(&r).contains(&format!("fp:{id}")),
+        "{}",
+        render_terminal(&r)
+    );
+}

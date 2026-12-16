@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::glob_matches;
+use crate::{glob_matches, Category, Severity};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SuppressionError {
@@ -57,6 +57,19 @@ impl Date {
             )));
         }
         Ok(Self { year, month, day })
+    }
+
+    /// Days since 1970-01-01, so two dates can be subtracted.
+    #[must_use]
+    pub fn days_since_epoch(self) -> i64 {
+        // Howard Hinnant's days-from-civil algorithm.
+        let y = i64::from(self.year) - i64::from(self.month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let m = i64::from(self.month);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(self.day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
     }
 
     /// The UTC date of a Unix timestamp.
@@ -197,6 +210,70 @@ impl Suppression {
     }
 }
 
+/// What policy allows to be suppressed (P1§8). Resolved from the policies in
+/// force; the default allows everything, which is what a scan with no policy
+/// gets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SuppressionLimits {
+    /// Every suppression must say when it ends.
+    pub require_expiry: bool,
+    /// The longest a suppression may run, from its creation date. Implies an
+    /// expiry is required.
+    pub max_lifetime_days: Option<u32>,
+    /// Findings in these categories cannot be suppressed.
+    pub forbidden_categories: Vec<Category>,
+    /// Findings of these severities cannot be suppressed.
+    pub forbidden_severities: Vec<Severity>,
+}
+
+impl SuppressionLimits {
+    /// Whether anything is restricted.
+    #[must_use]
+    pub fn is_unrestricted(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Why `s` may not be applied, or `Ok` if policy allows it. `finding` is
+    /// the category and severity of the finding it would hide; without it only
+    /// the limits that do not depend on the finding are checked.
+    ///
+    /// # Errors
+    /// The reason, in words a person can act on.
+    pub fn check(
+        &self,
+        s: &Suppression,
+        finding: Option<(Category, Severity)>,
+    ) -> Result<(), String> {
+        if let Some((category, severity)) = finding {
+            if self.forbidden_categories.contains(&category) {
+                return Err(format!(
+                    "policy does not allow {category:?} findings to be suppressed"
+                ));
+            }
+            if self.forbidden_severities.contains(&severity) {
+                return Err(format!(
+                    "policy does not allow {severity:?} findings to be suppressed"
+                ));
+            }
+        }
+        match (s.expires, self.max_lifetime_days) {
+            (None, Some(max)) => Err(format!(
+                "policy requires an expiry, at most {max} days after creation"
+            )),
+            (None, None) if self.require_expiry => Err("policy requires an expiry".to_owned()),
+            (Some(e), Some(max))
+                if e.days_since_epoch() - s.created.days_since_epoch() > i64::from(max) =>
+            {
+                Err(format!(
+                    "expires {e}, which is more than the {max} days policy allows after {}",
+                    s.created
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +399,106 @@ mod tests {
         assert!(SuppressionStatus::FalsePositive.removes_from_active());
         assert!(SuppressionStatus::Suppressed.removes_from_active());
         assert!(!SuppressionStatus::UnderReview.removes_from_active());
+    }
+
+    fn at(y: i32, m: u8, d: u8) -> Date {
+        Date::new(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn days_between_dates_are_calendar_days() {
+        assert_eq!(at(1970, 1, 1).days_since_epoch(), 0);
+        assert_eq!(
+            at(2000, 3, 1).days_since_epoch() - at(2000, 2, 28).days_since_epoch(),
+            2,
+            "leap year"
+        );
+        assert_eq!(
+            at(2100, 3, 1).days_since_epoch() - at(2100, 2, 28).days_since_epoch(),
+            1,
+            "not a leap year"
+        );
+        assert_eq!(
+            at(2027, 1, 1).days_since_epoch() - at(2026, 1, 1).days_since_epoch(),
+            365
+        );
+        for secs in [0_i64, 86_400 * 20_000, 86_400 * 12_345 + 5] {
+            let d = Date::from_unix_secs(secs);
+            assert_eq!(d.days_since_epoch(), secs.div_euclid(86_400), "{d}");
+        }
+    }
+
+    fn entry(created: Date, expires: Option<Date>) -> Suppression {
+        Suppression {
+            created,
+            expires,
+            ..s()
+        }
+    }
+
+    #[test]
+    fn limits_allow_everything_by_default() {
+        let l = SuppressionLimits::default();
+        assert!(l.is_unrestricted());
+        let forever = entry(at(2026, 1, 1), None);
+        assert_eq!(
+            l.check(&forever, Some((Category::Secret, Severity::Critical))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn limits_forbid_categories_and_severities() {
+        let l = SuppressionLimits {
+            forbidden_categories: vec![Category::Secret],
+            forbidden_severities: vec![Severity::Critical],
+            ..SuppressionLimits::default()
+        };
+        let e = entry(at(2026, 1, 1), Some(at(2026, 2, 1)));
+        assert!(l
+            .check(&e, Some((Category::Secret, Severity::Low)))
+            .unwrap_err()
+            .contains("Secret"));
+        assert!(l
+            .check(&e, Some((Category::Bug, Severity::Critical)))
+            .unwrap_err()
+            .contains("Critical"));
+        assert_eq!(l.check(&e, Some((Category::Bug, Severity::Low))), Ok(()));
+        // Without the finding there is nothing to test the category against.
+        assert_eq!(l.check(&e, None), Ok(()));
+    }
+
+    #[test]
+    fn limits_require_an_expiry_and_cap_its_length() {
+        let need = SuppressionLimits {
+            require_expiry: true,
+            ..SuppressionLimits::default()
+        };
+        assert!(need
+            .check(&entry(at(2026, 1, 1), None), None)
+            .unwrap_err()
+            .contains("expiry"));
+        assert_eq!(
+            need.check(&entry(at(2026, 1, 1), Some(at(2099, 1, 1))), None),
+            Ok(())
+        );
+
+        let capped = SuppressionLimits {
+            max_lifetime_days: Some(90),
+            ..SuppressionLimits::default()
+        };
+        assert!(capped
+            .check(&entry(at(2026, 1, 1), None), None)
+            .unwrap_err()
+            .contains("90"));
+        assert_eq!(
+            capped.check(&entry(at(2026, 1, 1), Some(at(2026, 4, 1))), None),
+            Ok(()),
+            "90 days exactly"
+        );
+        assert!(capped
+            .check(&entry(at(2026, 1, 1), Some(at(2026, 4, 2))), None)
+            .unwrap_err()
+            .contains("more than"));
     }
 }

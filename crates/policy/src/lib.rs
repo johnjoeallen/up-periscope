@@ -28,9 +28,11 @@ pub const SUPPRESSIONS_PATH: &str = ".periscope/suppressions.json";
 
 pub use parse::{
     AnalysisSection, BaselineSpec, Exception, MergeSection, Policy, PolicyError, PolicyRule,
-    SUPPORTED_VERSION,
+    SuppressionSection, SUPPORTED_VERSION,
 };
-pub use resolve::{resolve, AppliedException, ExpiredException, ResolveContext, Resolved};
+pub use resolve::{
+    resolve, suppression_limits, AppliedException, ExpiredException, ResolveContext, Resolved,
+};
 
 #[cfg(test)]
 mod tests;

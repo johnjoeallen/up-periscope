@@ -720,3 +720,88 @@ fn an_invalid_list_is_rejected_whole() {
         Err(ApplyError::MissingFingerprint(_))
     ));
 }
+
+// ---- what policy allows to be suppressed ------------------------------------------------
+
+use core_model::SuppressionLimits;
+
+use crate::suppress::apply_with_limits;
+
+#[test]
+fn a_suppression_policy_forbids_is_refused_and_the_finding_counts() {
+    let (mut fs, id) = flagged();
+    fs[0].category = Category::Secret;
+    let limits = SuppressionLimits {
+        forbidden_categories: vec![Category::Secret],
+        ..SuppressionLimits::default()
+    };
+    let r = apply_with_limits(
+        &fs,
+        &[sup(&id, SuppressionStatus::Accepted)],
+        today(),
+        &limits,
+    )
+    .unwrap();
+    assert!(!r.is_suppressed(0), "the finding counts");
+    assert_eq!(r.refused.len(), 1);
+    assert_eq!(r.refused[0].suppression, 0);
+    assert!(r.refused[0].reason.contains("Secret"), "{:?}", r.refused);
+    assert!(r.unused.is_empty(), "it matched, so it is not stale");
+
+    // The same suppression on a finding policy allows is applied.
+    fs[0].category = Category::Bug;
+    let r = apply_with_limits(
+        &fs,
+        &[sup(&id, SuppressionStatus::Accepted)],
+        today(),
+        &limits,
+    )
+    .unwrap();
+    assert!(r.is_suppressed(0) && r.refused.is_empty());
+}
+
+#[test]
+fn a_refused_suppression_does_not_hide_a_later_valid_one() {
+    let (mut fs, id) = flagged();
+    fs[0].severity = Severity::High;
+    let limits = SuppressionLimits {
+        max_lifetime_days: Some(30),
+        ..SuppressionLimits::default()
+    };
+    let mut long = sup(&id, SuppressionStatus::Accepted); // 2026-01-01 .. 2026-12-31
+    long.justification = "the long one, over the limit".into();
+    let mut short = sup(&id, SuppressionStatus::Accepted);
+    short.expires = Some("2026-01-20".parse().unwrap());
+    // Judged at a date inside the short one's life.
+    let r = apply_with_limits(&fs, &[long, short], "2026-01-10".parse().unwrap(), &limits).unwrap();
+    assert!(r.is_suppressed(0));
+    assert_eq!(r.applied[0].unwrap().suppression, 1);
+    assert_eq!(
+        r.refused.iter().map(|x| x.suppression).collect::<Vec<_>>(),
+        [0]
+    );
+}
+
+#[test]
+fn an_expiry_requirement_refuses_an_open_ended_suppression() {
+    let (fs, id) = flagged();
+    let limits = SuppressionLimits {
+        require_expiry: true,
+        ..SuppressionLimits::default()
+    };
+    let mut s = sup(&id, SuppressionStatus::Accepted);
+    s.expires = None;
+    let r = apply_with_limits(&fs, &[s], today(), &limits).unwrap();
+    assert!(!r.is_suppressed(0));
+    assert!(r.refused[0].reason.contains("expiry"));
+}
+
+#[test]
+fn unrestricted_limits_change_nothing() {
+    let (fs, id) = flagged();
+    let s = sup(&id, SuppressionStatus::Accepted);
+    let a = apply(&fs, std::slice::from_ref(&s), today()).unwrap();
+    let b = apply_with_limits(&fs, &[s], today(), &SuppressionLimits::default()).unwrap();
+    assert_eq!(a.applied, b.applied);
+    assert!(a.refused.is_empty() && b.refused.is_empty());
+}

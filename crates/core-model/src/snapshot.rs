@@ -53,6 +53,7 @@ pub const SNAPSHOT_METRICS: &[&str] = &[
     "findings.resolved",
     "findings.suppressed",
     "suppressions.expired",
+    "suppressions.refused",
     "suppressions.unused",
 ];
 

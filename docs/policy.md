@@ -118,6 +118,13 @@ and the date, which is where the trust decision lives. `scan --base` makes it:
 - The hash of each policy text is recorded (`policy.sources`) for the audit
   trail.
 
+### What may be suppressed
+
+A `suppressions` section limits what a suppression may do: `require-expiry`,
+`max-lifetime-days`, and `never-suppress` with `categories` and `severities`.
+The organisation's values are floors that a repository can tighten but not
+loosen. See `fingerprints.md`.
+
 ### Changing the policy
 
 A pull request that changes anything under `.periscope/` (matched without

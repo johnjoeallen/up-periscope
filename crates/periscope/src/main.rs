@@ -28,8 +28,49 @@ struct Cli {
 enum Command {
     /// Analyse a revision of a local Git repository.
     Scan(Box<ScanArgs>),
+    /// Record a decision not to count a finding: appends a validated entry to a
+    /// suppressions file. Commit the file; under a quality gate it applies once it
+    /// is on the target branch, and changing it needs review.
+    Suppress(Box<SuppressArgs>),
     /// Serve the status page (placeholder until the server lands).
     Serve,
+}
+
+#[derive(clap::Args)]
+struct SuppressArgs {
+    /// The finding's fingerprint: the `fp:` value in the terminal report, or
+    /// `findings[].fingerprint.id` in the JSON report.
+    #[arg(long)]
+    fingerprint: String,
+    /// accepted (a real finding you accept), false-positive, suppressed or
+    /// under-review (still counts until decided).
+    #[arg(long)]
+    status: String,
+    /// Why. At least 10 characters; this is what a reviewer reads.
+    #[arg(long)]
+    justification: String,
+    /// Who decided (default: `git config user.name` of the repository).
+    #[arg(long)]
+    author: Option<String>,
+    /// Last day it applies, YYYY-MM-DD. Policy may require one.
+    #[arg(long)]
+    expires: Option<String>,
+    /// Limit it to paths matching this glob.
+    #[arg(long)]
+    scope: Option<String>,
+    /// The suppressions file (default: .periscope/suppressions.json in the repository).
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// The repository root, where `.periscope/` lives.
+    #[arg(long, default_value = ".")]
+    repository: PathBuf,
+    /// A JSON scan report. With it the finding is looked up, so a fingerprint that
+    /// matches nothing is caught and policy limits on category and severity apply.
+    #[arg(long)]
+    report: Option<PathBuf>,
+    /// The organisation's policy, for limits on what may be suppressed.
+    #[arg(long)]
+    policy_base: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -113,6 +154,7 @@ fn main() -> ExitCode {
     };
     match cli.command {
         Command::Scan(args) => ExitCode::from(run_scan(&args)),
+        Command::Suppress(args) => ExitCode::from(run_suppress(&args)),
         Command::Serve => match serve() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -121,6 +163,112 @@ fn main() -> ExitCode {
             }
         },
     }
+}
+
+fn run_suppress(args: &SuppressArgs) -> u8 {
+    let fail = |code: u8, msg: String| {
+        eprintln!("periscope: {msg}");
+        code
+    };
+    let status =
+        match serde_json::from_value(serde_json::Value::String(args.status.replace('-', "_"))) {
+            Ok(s) => s,
+            Err(_) => {
+                return fail(
+                    exit::INVALID_CONFIG,
+                    format!(
+                    "unknown status {:?} (accepted, false-positive, suppressed or under-review)",
+                    args.status
+                ),
+                )
+            }
+        };
+    let expires = match args.expires.as_deref().map(str::parse::<core_model::Date>) {
+        None => None,
+        Some(Ok(d)) => Some(d),
+        Some(Err(e)) => return fail(exit::INVALID_CONFIG, e.to_string()),
+    };
+    let author = match args.author.clone().or_else(|| git_user(&args.repository)) {
+        Some(a) if !a.trim().is_empty() => a,
+        _ => {
+            return fail(
+                exit::INVALID_CONFIG,
+                "who is deciding? pass --author, or set git config user.name".into(),
+            )
+        }
+    };
+    let limits = match scanner::policy_limits(&args.repository, args.policy_base.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return fail(exit::INVALID_CONFIG, format!("policy: {e}")),
+    };
+    let finding = match &args.report {
+        None => None,
+        Some(r) => match scanner::finding_in_report(r, &args.fingerprint) {
+            Ok(f) => Some(f),
+            Err(e) => return fail(exit::INVALID_CONFIG, e),
+        },
+    };
+    let file = args
+        .file
+        .clone()
+        .unwrap_or_else(|| args.repository.join(".periscope/suppressions.json"));
+    let entry = scanner::add_suppression(&scanner::AddRequest {
+        file: &file,
+        fingerprint: args.fingerprint.clone(),
+        status,
+        justification: args.justification.clone(),
+        author,
+        created: scanner::today_utc(),
+        expires,
+        scope: args.scope.clone(),
+        limits: &limits,
+        finding,
+    });
+    match entry {
+        Ok(e) => {
+            println!(
+                "added to {}:\n  {} {:?} by {} on {}{}{}\n  {}",
+                file.display(),
+                e.fingerprint,
+                e.status,
+                e.author,
+                e.created,
+                e.expires.map_or_else(
+                    || ", never expires".to_owned(),
+                    |d| format!(", expires {d}")
+                ),
+                e.scope
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!(", only in {s}")),
+                e.justification
+            );
+            if args.report.is_none() && !limits.is_unrestricted() {
+                println!(
+                    "note: category and severity limits were not checked (no --report); \
+                     a scan applies them either way"
+                );
+            }
+            println!(
+                "commit it. Under a quality gate it applies once it is on the target branch, \
+                 and a change to .periscope/ needs review."
+            );
+            exit::OK
+        }
+        Err(scanner::AddError::Invalid(m)) => fail(exit::INVALID_CONFIG, m),
+        Err(scanner::AddError::Io(m)) => fail(exit::EXECUTION_ERROR, m),
+    }
+}
+
+fn git_user(repository: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["config", "user.name"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 fn run_scan(args: &ScanArgs) -> u8 {
